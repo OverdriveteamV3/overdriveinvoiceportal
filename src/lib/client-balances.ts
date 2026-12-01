@@ -10,6 +10,7 @@ import {
   isDocumentLinkedClientSnapshot,
   isNamedClient,
 } from "@/lib/catalog-clients";
+import { extraContactValues } from "@/lib/client-form";
 import { buildRecordLabel, type DatabaseSchema, type StoredRecord } from "@/lib/storage/dataBins";
 import { recordProfileId } from "@/lib/storage/storage-scope";
 
@@ -17,7 +18,9 @@ export type ClientCatalogData = {
   clientName: string;
   companyName: string;
   email: string;
+  emails: string[];
   phone: string;
+  phones: string[];
   url: string;
   profileImage: string;
   addressLine1: string;
@@ -69,7 +72,9 @@ export function clientCatalogFromRecord(record: StoredRecord): ClientCatalogData
     clientName: (record.data.clientName as string) || "",
     companyName: (record.data.companyName as string) || "",
     email: (record.data.email as string) || "",
+    emails: extraContactValues(record.data.emails),
     phone: (record.data.phone as string) || "",
+    phones: extraContactValues(record.data.phones),
     url: (record.data.url as string) || "",
     profileImage: (record.data.profileImage as string) || "",
     addressLine1: (record.data.addressLine1 as string) || "",

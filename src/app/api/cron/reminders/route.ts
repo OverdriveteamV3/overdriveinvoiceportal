@@ -112,5 +112,76 @@ export async function GET(request: Request) {
     }
   }
 
+  const dayAgo = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+  const threeDaysAgo = new Date(Date.now() - 72 * 60 * 60 * 1000).toISOString();
+  const { data: drafts } = await supabase
+    .from("opportunities")
+    .select("id, title, locale, updated_at, clients(email, display_name)")
+    .eq("lifecycle", "draft")
+    .lte("updated_at", dayAgo)
+    .is("archived_at", null);
+
+  for (const row of drafts ?? []) {
+    const client = (row as { clients?: { email?: string; display_name?: string } | Array<{ email?: string; display_name?: string }> }).clients;
+    const person = Array.isArray(client) ? client[0] : client;
+    const email = person?.email?.trim();
+    if (!email) continue;
+    const stalled = String(row.updated_at) <= threeDaysAgo;
+    const kind = stalled ? "quote-draft-72" : "quote-draft-24";
+    const claimed = await claimNotification(kind, row.id);
+    if (!claimed) continue;
+    const spanish = row.locale === "es";
+    try {
+      await sendPlainEmail({
+        to: email,
+        subject: spanish ? "Tu cotización sigue en borrador" : "Your quote draft is still open",
+        text: spanish
+          ? `Hola ${person?.display_name || ""}. ${row.title} sigue guardado. Entra para terminarlo.`
+          : `Hi ${person?.display_name || "there"}. ${row.title} is still a draft. Sign in to finish it.`,
+      });
+      sent += 1;
+    } catch (error) {
+      await supabase.from("notification_sends").delete().eq("kind", kind).eq("entity_key", row.id);
+      console.error(error);
+    }
+  }
+
+  const { data: expired } = await supabase
+    .from("quote_versions")
+    .select("id, opportunity_id, expires_on, opportunities(id, stage, locale, title, profile_id, clients(email, display_name))")
+    .lt("expires_on", today)
+    .not("expires_on", "is", null);
+
+  for (const row of expired ?? []) {
+    const opportunity = Array.isArray(row.opportunities) ? row.opportunities[0] : row.opportunities;
+    if (!opportunity || opportunity.stage !== "quote_sent") continue;
+    const claimed = await claimNotification("quote-expired", String(opportunity.id));
+    if (!claimed) continue;
+    await supabase.from("opportunities").update({ stage: "closed_lost", lifecycle: "expired" }).eq("id", opportunity.id);
+    await supabase.from("opportunity_stage_events").insert({
+      opportunity_id: opportunity.id,
+      actor: "cron",
+      from_stage: "quote_sent",
+      to_stage: "closed_lost",
+      reason: "Quote expired. Send a new quote from the editor.",
+    });
+    const client = Array.isArray(opportunity.clients) ? opportunity.clients[0] : opportunity.clients;
+    const email = client?.email?.trim();
+    if (!email) continue;
+    const spanish = opportunity.locale === "es";
+    try {
+      await sendPlainEmail({
+        to: email,
+        subject: spanish ? "La cotización venció" : "The quote expired",
+        text: spanish
+          ? `La cotización de ${opportunity.title} venció. Pídenos una nueva.`
+          : `The quote for ${opportunity.title} expired. Ask us to send a new one.`,
+      });
+      sent += 1;
+    } catch (error) {
+      console.error(error);
+    }
+  }
+
   return NextResponse.json({ sent, sms: "off" });
 }

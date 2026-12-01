@@ -10,7 +10,8 @@ export type CatalogSystem = {
 
 export function isCatalogSystemRecord(record: StoredRecord): boolean {
   if (record.data.catalog === true) return true;
-  return record.id.startsWith("catalog-system-");
+  if (record.id.startsWith("catalog-system-")) return true;
+  return String(record.data.title ?? record.data.laborTitle ?? "").trim().length > 0;
 }
 
 export function parseCatalogSystem(

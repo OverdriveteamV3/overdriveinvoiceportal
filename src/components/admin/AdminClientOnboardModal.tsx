@@ -3,8 +3,9 @@
 import { useEffect, useState } from "react";
 import AdminClientProfileUpload from "@/components/admin/AdminClientProfileUpload";
 import AdminClientAddressCard from "@/components/admin/AdminClientAddressCard";
+import AdminClientContactFields from "@/components/admin/AdminClientContactFields";
 import AdminIcon from "@/components/admin/AdminIcons";
-import { EMPTY_CLIENT_FORM, formatPhoneNumber } from "@/lib/client-form";
+import { EMPTY_CLIENT_FORM, savedContactFields } from "@/lib/client-form";
 import { upsertStorageRecord } from "@/lib/storage/dbClient";
 
 type AdminClientOnboardModalProps = {
@@ -54,6 +55,14 @@ export default function AdminClientOnboardModal({
     setForm((prev) => ({ ...prev, [field]: value }));
   };
 
+  const setContactList = (kind: "email" | "phone", values: string[]) => {
+    if (kind === "email") {
+      setForm((prev) => ({ ...prev, email: values[0] ?? "", emails: values.slice(1) }));
+      return;
+    }
+    setForm((prev) => ({ ...prev, phone: values[0] ?? "", phones: values.slice(1) }));
+  };
+
   const handleSubmit = async (event: React.FormEvent) => {
     event.preventDefault();
     const clientName = form.clientName.trim();
@@ -66,6 +75,7 @@ export default function AdminClientOnboardModal({
     setError(null);
 
     try {
+      const contact = savedContactFields(form);
       await upsertStorageRecord({
         id: `client-catalog-${crypto.randomUUID()}`,
         binId: "clients",
@@ -73,8 +83,10 @@ export default function AdminClientOnboardModal({
         data: {
           clientName,
           companyName: form.companyName.trim(),
-          email: form.email.trim(),
-          phone: form.phone.trim(),
+          email: contact.email,
+          emails: contact.emails,
+          phone: contact.phone,
+          phones: contact.phones,
           url: form.url.trim(),
           profileImage: form.profileImage,
           addressLine1: form.addressLine1.trim(),
@@ -168,37 +180,14 @@ export default function AdminClientOnboardModal({
               disabled={saving}
             />
           </div>
-          <div className="grid gap-4 sm:grid-cols-2">
-            <div>
-              <label className="doc-label" htmlFor="onboard-email">
-                Email
-              </label>
-              <input
-                id="onboard-email"
-                className="field"
-                type="email"
-                placeholder="client@email.com"
-                value={form.email}
-                onChange={(e) => update("email", e.target.value)}
-                disabled={saving}
-              />
-            </div>
-            <div>
-              <label className="doc-label" htmlFor="onboard-phone">
-                Phone
-              </label>
-              <input
-                id="onboard-phone"
-                className="field"
-                placeholder="(555) 555-5555"
-                value={form.phone}
-                onChange={(e) =>
-                  update("phone", formatPhoneNumber(e.target.value))
-                }
-                disabled={saving}
-              />
-            </div>
-          </div>
+          <AdminClientContactFields
+            idPrefix="onboard"
+            emails={[form.email, ...form.emails]}
+            phones={[form.phone, ...form.phones]}
+            onEmailsChange={(values) => setContactList("email", values)}
+            onPhonesChange={(values) => setContactList("phone", values)}
+            disabled={saving}
+          />
           <AdminClientAddressCard
             values={form}
             onChange={update}

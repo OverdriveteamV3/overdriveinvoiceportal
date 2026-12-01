@@ -89,7 +89,7 @@ export function createDefaultDocument(mode: "quote" | "invoice" = "quote"): Invo
       hours: 0,
       hourlyRate: 0,
     },
-    taxRate: 8,
+    taxRate: 8.75,
     notes: "",
   };
 }

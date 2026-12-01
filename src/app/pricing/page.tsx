@@ -24,7 +24,9 @@ export default async function PricingPage() {
     <main className="price">
       <header className="price-top">
         <div className="price-bar">
-          <span />
+          <Link href="/" className="price-back">
+            {copy.back}
+          </Link>
           <Link href="/" aria-label={copy.homeAria}>
             <img src="/overdrive-logo.webp" alt="Over Drive" />
           </Link>
@@ -53,7 +55,7 @@ export default async function PricingPage() {
                   <header>
                     <h3>{plan.name}</h3>
                     <p>
-                      <span>{copy.from}</span>
+                      <span>{plan.quoteLabel ? copy.quote : copy.from}</span>
                       {plan.price}
                     </p>
                   </header>
@@ -79,7 +81,7 @@ export default async function PricingPage() {
               <header>
                 <h3>{copy.brandName}</h3>
                 <p>
-                  <span>{copy.from}</span>
+                  <span>{copy.quote}</span>
                   $99
                 </p>
               </header>
@@ -195,6 +197,32 @@ export default async function PricingPage() {
         }
 
         .price-bar .od-lang { justify-self: end; }
+
+        .price-back {
+          justify-self: start;
+          display: inline-flex;
+          align-items: center;
+          min-height: 36px;
+          padding: 0 14px;
+          border: 1px solid rgba(255, 255, 255, 0.28);
+          border-radius: 999px;
+          color: #f4f7f8;
+          font-size: 12px;
+          font-weight: 700;
+          letter-spacing: 0.6px;
+          text-transform: uppercase;
+        }
+
+        .price-back:hover,
+        .price-back:focus-visible {
+          border-color: #f8f959;
+          color: #f8f959;
+        }
+
+        .price-back:focus-visible {
+          outline: 2px solid #f8f959;
+          outline-offset: 3px;
+        }
 
         .price-top img {
           width: 240px;
@@ -488,7 +516,6 @@ export default async function PricingPage() {
             justify-content: space-between;
             gap: 12px;
           }
-          .price-bar > span { display: none; }
           .price-top img { width: 148px; }
           .price-hero h1,
           .price-foot h2 { font-size: clamp(34px, 10vw, 52px); }

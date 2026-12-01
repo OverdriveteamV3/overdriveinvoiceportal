@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
-import { crmClient, issueInvoice, listInvoices } from "@/lib/crm/db";
+import { crmClient, deleteInvoice, issueInvoice, listInvoices, updateInvoice } from "@/lib/crm/db";
+import { dollarsToCents } from "@/lib/crm/money";
 import { crmError, requireCrmAdmin } from "@/lib/crm/http";
 import { createCrmCheckoutUrl } from "@/lib/stripe-checkout";
 
@@ -24,6 +25,27 @@ export async function POST(request: Request) {
   try {
     if (body.action === "issue") {
       await issueInvoice(invoiceId, profile.profileId);
+      return NextResponse.json({ ok: true });
+    }
+    if (body.action === "update") {
+      const dueOn = String(body.dueOn ?? "").trim();
+      const amount = String(body.amount ?? "").replace(/[$,\s]/g, "");
+      if (!/^\d+(\.\d{1,2})?$/.test(amount)) {
+        return NextResponse.json({ error: "Enter an amount like 1000.00." }, { status: 400 });
+      }
+      await updateInvoice({
+        invoiceId,
+        profileId: profile.profileId,
+        documentNumber: String(body.documentNumber ?? ""),
+        kind: String(body.kind ?? ""),
+        status: String(body.status ?? ""),
+        totalCents: dollarsToCents(Number(amount)),
+        dueOn: dueOn || null,
+      });
+      return NextResponse.json({ ok: true });
+    }
+    if (body.action === "delete") {
+      await deleteInvoice(invoiceId, profile.profileId);
       return NextResponse.json({ ok: true });
     }
     if (body.action === "pay") {

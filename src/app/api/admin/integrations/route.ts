@@ -7,7 +7,7 @@ import {
   type IntegrationService,
 } from "@/lib/integration-settings";
 
-const SERVICES: IntegrationService[] = ["storage", "email", "sms", "stripe"];
+const SERVICES: IntegrationService[] = ["storage", "email", "stripe"];
 
 function isService(value: unknown): value is IntegrationService {
   return SERVICES.includes(value as IntegrationService);

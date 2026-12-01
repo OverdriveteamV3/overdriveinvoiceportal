@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { archiveOpportunity, addTask, decideSubmission, setOpportunityStage, updateSubmission } from "@/lib/crm/db";
+import { archiveOpportunity, addTask, decideSubmission, savePipelineBoard, setOpportunityStage, updateSubmission } from "@/lib/crm/db";
 import { crmError, requireCrmAdmin } from "@/lib/crm/http";
 import { isSalesStage } from "@/lib/crm/stages";
 
@@ -34,6 +34,26 @@ export async function POST(request: Request, { params }: Params) {
         actor: profile.username,
         reason: body.reason,
       });
+    } else if (body.action === "return") {
+      await setOpportunityStage({
+        opportunityId: id,
+        profileId: profile.profileId,
+        stage: "new_lead",
+        actor: profile.username,
+        reason: "Returned to the pipeline",
+      });
+      await savePipelineBoard({
+        opportunityId: id,
+        profileId: profile.profileId,
+        column: "",
+      });
+      await archiveOpportunity({
+        opportunityId: id,
+        profileId: profile.profileId,
+        actor: profile.username,
+        reason: "",
+        reopen: true,
+      });
     } else if (body.action === "archive" || body.action === "reopen") {
       const reason = String(body.reason ?? "").trim();
       if (body.action === "archive" && !reason) {
@@ -65,6 +85,17 @@ export async function POST(request: Request, { params }: Params) {
         email: String(body.email ?? ""),
         phone: String(body.phone ?? ""),
         website: String(body.website ?? ""),
+      });
+    } else if (body.action === "pipeline") {
+      await savePipelineBoard({
+        opportunityId: id,
+        profileId: profile.profileId,
+        checks: body.checks,
+        tasks: body.tasks,
+        agent: Object.prototype.hasOwnProperty.call(body, "agent") ? String(body.agent ?? "") : undefined,
+        files: body.files,
+        column: Object.prototype.hasOwnProperty.call(body, "column") ? String(body.column ?? "") : undefined,
+        note: Object.prototype.hasOwnProperty.call(body, "note") ? String(body.note ?? "") : undefined,
       });
     } else if (body.action === "task") {
       const task = String(body.body ?? "").trim();

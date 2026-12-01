@@ -2,13 +2,15 @@ import Link from "next/link";
 import LanguageToggle from "@/components/home/LanguageToggle";
 import PortalDashboard from "@/components/portal/PortalDashboard";
 import { getPortalAccount } from "@/lib/crm/portal-account";
-import { crmClient, listClientQuoteOffers } from "@/lib/crm/db";
+import { portalDecisionAlerts } from "@/lib/crm/portal-decisions";
+import { crmClient, listClientDecisionNotes, listPortalQuotes } from "@/lib/crm/db";
 import {
   DEMO_PROJECT_NAME_PREFIX,
   type PortalInvoiceSummary,
   type PortalProjectCard,
 } from "@/lib/crm/portal-demo-projects";
 import { getLocale } from "@/lib/get-locale";
+import { listPortalDrafts } from "@/lib/quote/store";
 
 export async function generateMetadata() {
   const locale = await getLocale();
@@ -108,9 +110,9 @@ function mapProject(row: ProjectRow): PortalProjectCard {
 export default async function PortalHome({
   searchParams,
 }: {
-  searchParams: Promise<{ error?: string }>;
+  searchParams: Promise<{ error?: string; session_id?: string }>;
 }) {
-  const { error } = await searchParams;
+  const { error, session_id: checkoutSessionId } = await searchParams;
   const [account, locale] = await Promise.all([getPortalAccount(), getLocale()]);
   const es = locale === "es";
 
@@ -148,14 +150,16 @@ export default async function PortalHome({
   }
 
   const supabase = crmClient();
-  const [{ data: memberships }, quoteOffers] = await Promise.all([
+  const [{ data: memberships }, quoteOffers, decisionNotes, quoteDrafts] = await Promise.all([
     supabase
       .from("portal_memberships")
       .select(
         "project_id, projects(id, name, created_at, stage, next_action, next_action_due, revision_allowance, rounds_used, order_id, onboarding_items(label, required, state), orders(id, document_number, total_cents, currency, invoices(id, document_number, kind, status, total_cents, currency)))"
       )
       .eq("portal_user_id", account.id),
-    listClientQuoteOffers(account.email).catch(() => []),
+    listPortalQuotes({ portalUserId: account.id, email: account.email }).catch(() => []),
+    listClientDecisionNotes(account.email).catch(() => []),
+    listPortalDrafts(account.id).catch(() => []),
   ]);
 
   const liveProjects = (memberships ?? []).flatMap((row) => {
@@ -178,6 +182,9 @@ export default async function PortalHome({
       liveProjects={liveProjects}
       hasSeededDemos={hasSeededDemos}
       quoteOffers={quoteOffers}
+      quoteDrafts={quoteDrafts}
+      decisionAlerts={portalDecisionAlerts(decisionNotes, es)}
+      checkoutReturned={Boolean(checkoutSessionId)}
     />
   );
 }

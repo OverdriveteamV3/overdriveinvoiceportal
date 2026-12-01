@@ -10,6 +10,7 @@ type CatalogLineItemPickerProps = {
   onSelect: (item: CatalogLineItem) => void;
   disabled?: boolean;
   loading?: boolean;
+  label?: string;
   variant?: "table" | "default";
 };
 
@@ -39,6 +40,7 @@ export default function CatalogLineItemPicker({
   onSelect,
   disabled = false,
   loading = false,
+  label = "Pick a Service",
   variant = "default",
 }: CatalogLineItemPickerProps) {
   const [open, setOpen] = useState(false);
@@ -111,7 +113,7 @@ export default function CatalogLineItemPicker({
       <ul
         ref={menuRef}
         role="listbox"
-        aria-label="Pick a Service"
+        aria-label={label}
         className="catalog-picker-menu catalog-picker-menu-floating"
         style={{
           top: menuPosition.top,
@@ -120,7 +122,7 @@ export default function CatalogLineItemPicker({
         }}
       >
         <li className="catalog-picker-menu-heading" aria-hidden>
-          Pick a Service
+          {label}
         </li>
         {items.map((item) => (
           <li key={item.id} role="option">
@@ -148,7 +150,7 @@ export default function CatalogLineItemPicker({
         }
         onClick={() => setOpen((value) => !value)}
         disabled={isDisabled}
-        aria-label="Pick a Service"
+        aria-label={label}
         aria-expanded={open}
         aria-haspopup="listbox"
       />

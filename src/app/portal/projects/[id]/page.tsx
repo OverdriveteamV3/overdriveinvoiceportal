@@ -1,5 +1,7 @@
 import { notFound, redirect } from "next/navigation";
+import JobProgress from "@/components/portal/JobProgress";
 import PortalHeader from "@/components/portal/PortalHeader";
+import "@/components/portal/portal-dashboard.css";
 import { submitPortalRevision } from "@/app/portal/projects/[id]/actions";
 import { getPortalAccount } from "@/lib/crm/portal-account";
 import { crmClient } from "@/lib/crm/db";
@@ -152,6 +154,8 @@ export default async function PortalProjectPage({ params }: Params) {
         backHref="/portal"
         backLabel={es ? "Todos los proyectos" : "All projects"}
       />
+
+      <JobProgress stage={String(project.stage)} es={es} />
 
       <section className="rounded-lg border border-zinc-200 bg-white p-4">
         <h2 className="text-sm font-semibold text-zinc-900">{es ? "Inicio" : "Onboarding"}</h2>

@@ -3,6 +3,8 @@ import { formatClientAddress, hasClientAddress } from "@/lib/client-form";
 import {
   calculateDraftTotals,
   formatMoney,
+  stackHasRecurring,
+  systemLines,
   type DraftState,
 } from "@/lib/drafts";
 
@@ -210,26 +212,40 @@ function drawInfoBox(
   return startY + boxH + SP.afterBox;
 }
 
-function drawLineItems(pdf: jsPDF, state: DraftState, startY: number): number {
+function drawLineItems(
+  pdf: jsPDF,
+  items: DraftState["services"],
+  title: string,
+  startY: number,
+  column: "qty" | "recurring" = "qty"
+): number {
+  const columnLabel = column === "recurring" ? "Recurring" : "Qty";
+  const columnValue = (item: DraftState["services"][number]) =>
+    column === "recurring" ? (item.recurring ? "Yes" : "No") : String(item.quantity);
+
+  const headerH = 8;
+  const drawHeader = (top: number) => {
+    drawBox(pdf, MARGIN, top, CONTENT_W, headerH, [245, 246, 248]);
+    pdf.setFont("helvetica", "bold");
+    pdf.setFontSize(column === "recurring" ? 6.5 : 7);
+    pdf.setTextColor(90, 90, 90);
+    const headerY = top + 5.5;
+    pdf.text("Item", TABLE.item.x + 3, headerY);
+    pdf.text("Description", TABLE.desc.x + 3, headerY);
+    pdf.text(columnLabel, TABLE.qty.x + TABLE.qty.w / 2, headerY, { align: "center" });
+    pdf.setFontSize(7);
+    pdf.text("Rate", TABLE.rate.x + TABLE.rate.w - 2, headerY, { align: "right" });
+    pdf.text("Amount", TABLE.amount.x + TABLE.amount.w - 3, headerY, {
+      align: "right",
+    });
+  };
+
   let y = ensureSpace(pdf, startY, 20);
-  y = sectionLabel(pdf, "Line Items", MARGIN, y);
+  y = sectionLabel(pdf, title, MARGIN, y);
   y += 2;
 
   let headerTop = y;
-  const headerH = 8;
-  drawBox(pdf, MARGIN, headerTop, CONTENT_W, headerH, [245, 246, 248]);
-
-  pdf.setFont("helvetica", "bold");
-  pdf.setFontSize(7);
-  pdf.setTextColor(90, 90, 90);
-  const headerY = headerTop + 5.5;
-  pdf.text("Item", TABLE.item.x + 3, headerY);
-  pdf.text("Description", TABLE.desc.x + 3, headerY);
-  pdf.text("Qty", TABLE.qty.x + TABLE.qty.w / 2, headerY, { align: "center" });
-  pdf.text("Rate", TABLE.rate.x + TABLE.rate.w - 2, headerY, { align: "right" });
-  pdf.text("Amount", TABLE.amount.x + TABLE.amount.w - 3, headerY, {
-    align: "right",
-  });
+  drawHeader(headerTop);
 
   y = headerTop + headerH;
   pdf.setFont("helvetica", "normal");
@@ -238,8 +254,8 @@ function drawLineItems(pdf: jsPDF, state: DraftState, startY: number): number {
 
   let tableBottom = y;
 
-  for (let i = 0; i < state.services.length; i++) {
-    const item = state.services[i];
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i];
     const itemLines = pdf.splitTextToSize(
       item.service.trim() || "-",
       TABLE.item.w - 6
@@ -258,18 +274,7 @@ function drawLineItems(pdf: jsPDF, state: DraftState, startY: number): number {
       y = nextY;
       headerTop = y;
       tableBottom = y;
-      drawBox(pdf, MARGIN, headerTop, CONTENT_W, headerH, [245, 246, 248]);
-      pdf.setFont("helvetica", "bold");
-      pdf.setFontSize(7);
-      pdf.setTextColor(90, 90, 90);
-      const headerY = headerTop + 5.5;
-      pdf.text("Item", TABLE.item.x + 3, headerY);
-      pdf.text("Description", TABLE.desc.x + 3, headerY);
-      pdf.text("Qty", TABLE.qty.x + TABLE.qty.w / 2, headerY, { align: "center" });
-      pdf.text("Rate", TABLE.rate.x + TABLE.rate.w - 2, headerY, { align: "right" });
-      pdf.text("Amount", TABLE.amount.x + TABLE.amount.w - 3, headerY, {
-        align: "right",
-      });
+      drawHeader(headerTop);
       y = headerTop + headerH;
       pdf.setFont("helvetica", "normal");
       pdf.setFontSize(8.5);
@@ -285,7 +290,7 @@ function drawLineItems(pdf: jsPDF, state: DraftState, startY: number): number {
     pdf.setTextColor(30, 30, 30);
     pdf.text(itemLines, TABLE.item.x + 3, textY);
     pdf.text(descLines, TABLE.desc.x + 3, textY);
-    pdf.text(String(item.quantity), TABLE.qty.x + TABLE.qty.w / 2, textY, {
+    pdf.text(columnValue(item), TABLE.qty.x + TABLE.qty.w / 2, textY, {
       align: "center",
     });
     pdf.text(moneyForPdf(item.unitPrice), TABLE.rate.x + TABLE.rate.w - 2, textY, {
@@ -322,13 +327,17 @@ function drawBottomPanels(
   const summaryW = 82;
   const summaryX = PAGE_W - MARGIN - summaryW;
   const laborW = CONTENT_W - summaryW - 8;
-  const hasLabor =
-    Boolean(state.laborTitle.trim()) ||
-    state.laborHours > 0 ||
-    state.laborRate > 0;
+  const laborLines = systemLines(state).filter(
+    (line) => line.title.trim() || line.description.trim() || line.hours > 0 || line.rate > 0
+  );
+  const hasLabor = laborLines.length > 0;
 
   const rows: Array<[string, string, boolean?]> = [
     ["Services", moneyForPdf(totals.serviceSubtotal)],
+    ["Stack", moneyForPdf(totals.stackSubtotal)],
+    ...(stackHasRecurring(state)
+      ? [["Recurring charges", moneyForPdf(totals.recurringTotal)] as [string, string]]
+      : []),
     ["Labor", moneyForPdf(totals.laborTotal)],
     ["Subtotal", moneyForPdf(totals.subtotal)],
     [taxLabel, moneyForPdf(totals.taxAmount)],
@@ -339,12 +348,7 @@ function drawBottomPanels(
   }
 
   const summaryH = 10 + rows.length * 5 + 16;
-  const laborTitleLines = state.laborTitle.trim()
-    ? pdf.splitTextToSize(state.laborTitle.trim(), laborW - 12).length
-    : 0;
-  const laborH = hasLabor
-    ? 10 + laborTitleLines * SP.row + 14 + 10
-    : 0;
+  const laborH = hasLabor ? 12 + laborLines.length * 11 + 14 : 0;
   const panelH = Math.max(summaryH, laborH, 48);
   const panelTop = ensureSpace(pdf, startY, panelH + 4);
 
@@ -357,26 +361,21 @@ function drawBottomPanels(
     let ly = panelTop + 6;
     ly = sectionLabel(pdf, "Systems | Applications", MARGIN + 6, ly);
 
-    if (state.laborTitle.trim()) {
+    laborLines.forEach((line) => {
+      const label = line.title.trim() || line.description.trim() || "System";
       pdf.setFont("helvetica", "normal");
-      pdf.setFontSize(9);
+      pdf.setFontSize(8.5);
       pdf.setTextColor(30, 30, 30);
-      const titleLines = pdf.splitTextToSize(
-        state.laborTitle.trim(),
-        laborW - 12
+      pdf.text(label, MARGIN + 6, ly + 2, { maxWidth: laborW - 52 });
+      pdf.setTextColor(100, 100, 100);
+      pdf.text(
+        `${line.hours || 0} hrs @ ${moneyForPdf(line.rate)}`,
+        MARGIN + laborW - 6,
+        ly + 2,
+        { align: "right" }
       );
-      pdf.text(titleLines, MARGIN + 6, ly + 2);
-      ly += 2 + titleLines.length * SP.row;
-    }
-
-    pdf.setFont("helvetica", "normal");
-    pdf.setFontSize(8.5);
-    pdf.setTextColor(100, 100, 100);
-    pdf.text(
-      `${state.laborHours || 0} hrs @ ${moneyForPdf(state.laborRate)}`,
-      MARGIN + 6,
-      ly + 4
-    );
+      ly += 11;
+    });
     pdf.setFont("helvetica", "bold");
     pdf.setFontSize(11);
     pdf.setTextColor(25, 25, 25);
@@ -470,7 +469,8 @@ async function buildInvoicePdfDocument(state: DraftState): Promise<jsPDF> {
   y = drawRule(pdf, y);
 
   y = drawInfoBox(pdf, state, y);
-  y = drawLineItems(pdf, state, y);
+  y = drawLineItems(pdf, state.services, "Line Items", y);
+  y = drawLineItems(pdf, state.stack ?? [], "Stack", y, "recurring");
   y = drawBottomPanels(pdf, state, y);
 
   if (state.notes.trim()) {

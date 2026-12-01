@@ -85,6 +85,7 @@ export default function PolicyDocument({
 
         <footer className="policy-footer">
           <nav aria-label={es ? "Políticas" : "Policies"}>
+            <Link href="/faq">{es ? "Preguntas frecuentes" : "FAQ"}</Link>
             <Link href="/privacy">{es ? "Privacidad" : "Privacy"}</Link>
             <Link href="/terms">{es ? "Términos y facturación" : "Terms & billing"}</Link>
             <Link href="/onboarding">{es ? "Incorporación y soporte" : "Onboarding & support"}</Link>

@@ -7,7 +7,8 @@ export type DocumentListStatus =
   | "Closed"
   | "Overdue"
   | "Quote"
-  | "Draft";
+  | "Draft"
+  | "Lost";
 
 export type DocumentStatusFilter =
   | "all"
@@ -37,7 +38,36 @@ function clientNameFromRecord(record: StoredRecord): string {
   ).trim();
 }
 
-export function getDocumentListStatus(record: StoredRecord): DocumentListStatus {
+export function isQuoteForClosedJob(
+  record: StoredRecord,
+  closedJobIds: ReadonlySet<string>
+): boolean {
+  if (record.binId !== "quotes") return false;
+  const opportunityId = opportunityIdFromRecord(record);
+  return Boolean(opportunityId && closedJobIds.has(opportunityId));
+}
+
+export function omitClosedJobQuotes(
+  records: StoredRecord[],
+  closedJobIds: ReadonlySet<string>
+): StoredRecord[] {
+  return records.filter((record) => !isQuoteForClosedJob(record, closedJobIds));
+}
+
+export function opportunityIdFromRecord(record: StoredRecord): string | null {
+  const explicit = record.data.opportunityId;
+  if (typeof explicit === "string" && explicit.trim()) return explicit.trim();
+  const match = record.id.match(/^(?:doc|quote|draft)-(.+)$/);
+  return match?.[1] ?? null;
+}
+
+export function getDocumentListStatus(
+  record: StoredRecord,
+  lostOpportunityIds?: ReadonlySet<string>
+): DocumentListStatus {
+  const opportunityId = opportunityIdFromRecord(record);
+  if (opportunityId && lostOpportunityIds?.has(opportunityId)) return "Lost";
+
   if (record.binId === "drafts") return "Draft";
 
   const state = resolveStateFromDocumentRecord(record);
@@ -58,10 +88,13 @@ export function getDocumentListStatus(record: StoredRecord): DocumentListStatus 
   return "Open";
 }
 
-export function getDocumentListRowMeta(record: StoredRecord): DocumentListRowMeta {
+export function getDocumentListRowMeta(
+  record: StoredRecord,
+  lostOpportunityIds?: ReadonlySet<string>
+): DocumentListRowMeta {
   const state = resolveStateFromDocumentRecord(record);
   const totals = state ? calculateDraftTotals(state) : null;
-  const status = getDocumentListStatus(record);
+  const status = getDocumentListStatus(record, lostOpportunityIds);
 
   const clientName =
     clientNameFromRecord(record) ||
@@ -90,11 +123,12 @@ export function getDocumentListRowMeta(record: StoredRecord): DocumentListRowMet
 
 export function documentMatchesStatusFilter(
   record: StoredRecord,
-  filter: DocumentStatusFilter
+  filter: DocumentStatusFilter,
+  lostOpportunityIds?: ReadonlySet<string>
 ): boolean {
   if (filter === "all") return true;
 
-  const status = getDocumentListStatus(record);
+  const status = getDocumentListStatus(record, lostOpportunityIds);
   switch (filter) {
     case "open":
       return status === "Open";
@@ -105,7 +139,7 @@ export function documentMatchesStatusFilter(
     case "quote":
       return status === "Quote";
     case "draft":
-      return status === "Draft";
+      return status === "Draft" || status === "Lost";
     default:
       return true;
   }
@@ -121,6 +155,8 @@ export function statusTabClass(status: DocumentListStatus): string {
       return "admin-client-tab admin-client-tab-overdue";
     case "Quote":
       return "admin-client-tab admin-client-tab-quote";
+    case "Lost":
+      return "admin-client-tab admin-client-tab-lost";
     default:
       return "admin-client-tab admin-client-tab-open-zero";
   }

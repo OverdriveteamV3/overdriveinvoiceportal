@@ -9,7 +9,7 @@ import {
 
 const KIND = "integration-settings";
 
-export type IntegrationService = "storage" | "email" | "sms" | "stripe";
+export type IntegrationService = "storage" | "email" | "stripe";
 
 type StoredEmail = {
   cleared: boolean;
@@ -20,13 +20,6 @@ type StoredEmail = {
   pass: string;
 };
 
-type StoredSms = {
-  cleared: boolean;
-  accountSid: string;
-  authToken: string;
-  fromNumber: string;
-};
-
 type StoredStripe = {
   cleared: boolean;
   secretKey: string;
@@ -35,7 +28,6 @@ type StoredStripe = {
 type StoredIntegrations = {
   storage?: { cleared: boolean };
   email?: StoredEmail;
-  sms?: StoredSms;
   stripe?: StoredStripe;
 };
 
@@ -55,13 +47,6 @@ export type IntegrationPublicView = {
     user: string;
     hasPassword: boolean;
     provider: string;
-  };
-  sms: {
-    connected: boolean;
-    cleared: boolean;
-    accountSid: string;
-    fromNumber: string;
-    hasToken: boolean;
   };
   stripe: {
     connected: boolean;
@@ -88,7 +73,6 @@ async function readStored(): Promise<StoredIntegrations> {
         ? { cleared: Boolean((data.storage as { cleared?: boolean }).cleared) }
         : undefined,
     email: readEmail(data.email),
-    sms: readSms(data.sms),
     stripe: readStripe(data.stripe),
   };
 }
@@ -103,17 +87,6 @@ function readEmail(value: unknown): StoredEmail | undefined {
     secure: Boolean(row.secure),
     user: text(row.user),
     pass: text(row.pass),
-  };
-}
-
-function readSms(value: unknown): StoredSms | undefined {
-  if (!value || typeof value !== "object") return undefined;
-  const row = value as Partial<StoredSms>;
-  return {
-    cleared: Boolean(row.cleared),
-    accountSid: text(row.accountSid),
-    authToken: text(row.authToken),
-    fromNumber: text(row.fromNumber),
   };
 }
 
@@ -177,27 +150,6 @@ export async function resendEmailAllowed(): Promise<boolean> {
   return Boolean(process.env.RESEND_API_KEY?.trim());
 }
 
-export async function resolveTwilioConfig(): Promise<{
-  accountSid: string;
-  authToken: string;
-  fromNumber: string;
-} | null> {
-  const stored = await readStored();
-  if (stored.sms?.cleared) return null;
-  if (stored.sms?.accountSid && stored.sms.authToken && stored.sms.fromNumber) {
-    return {
-      accountSid: stored.sms.accountSid,
-      authToken: stored.sms.authToken,
-      fromNumber: stored.sms.fromNumber,
-    };
-  }
-  const accountSid = process.env.TWILIO_ACCOUNT_SID?.trim() ?? "";
-  const authToken = process.env.TWILIO_AUTH_TOKEN?.trim() ?? "";
-  const fromNumber = process.env.TWILIO_PHONE_NUMBER?.trim() ?? "";
-  if (!accountSid || !authToken || !fromNumber) return null;
-  return { accountSid, authToken, fromNumber };
-}
-
 export async function resolveStripeSecret(): Promise<string | null> {
   const stored = await readStored();
   if (stored.stripe?.cleared) return null;
@@ -209,7 +161,6 @@ export async function getIntegrationPublicView(): Promise<IntegrationPublicView>
   const stored = await readStored();
   const smtp = await resolveSmtpConfig();
   const resend = await resendEmailAllowed();
-  const twilio = await resolveTwilioConfig();
   const stripeKey = await resolveStripeSecret();
   const backend = getStorageBackend();
   const storageCleared = Boolean(stored.storage?.cleared);
@@ -224,7 +175,6 @@ export async function getIntegrationPublicView(): Promise<IntegrationPublicView>
       ? stored.email.secure
       : process.env.SMTP_SECURE === "true";
 
-  const smsCleared = Boolean(stored.sms?.cleared);
   const stripeCleared = Boolean(stored.stripe?.cleared);
 
   return {
@@ -243,13 +193,6 @@ export async function getIntegrationPublicView(): Promise<IntegrationPublicView>
       user: emailUser,
       hasPassword: Boolean(smtp),
       provider: emailCleared ? "" : smtp ? "SMTP" : resend ? "Resend" : "",
-    },
-    sms: {
-      connected: Boolean(twilio),
-      cleared: smsCleared,
-      accountSid: smsCleared ? "" : stored.sms?.accountSid || process.env.TWILIO_ACCOUNT_SID?.trim() || "",
-      fromNumber: smsCleared ? "" : stored.sms?.fromNumber || process.env.TWILIO_PHONE_NUMBER?.trim() || "",
-      hasToken: Boolean(twilio),
     },
     stripe: {
       connected: Boolean(stripeKey),
@@ -285,18 +228,6 @@ export async function saveIntegrationService(
     };
   }
 
-  if (service === "sms") {
-    const accountSid = text(input.accountSid);
-    const fromNumber = text(input.fromNumber);
-    const authToken =
-      text(input.authToken) ||
-      (stored.sms?.cleared ? "" : stored.sms?.authToken || process.env.TWILIO_AUTH_TOKEN?.trim() || "");
-    if (!accountSid || !fromNumber || !authToken) {
-      throw new Error("Account SID, auth token, and from number are required.");
-    }
-    stored.sms = { cleared: false, accountSid, authToken, fromNumber };
-  }
-
   if (service === "stripe") {
     const secretKey =
       text(input.secretKey) ||
@@ -319,14 +250,10 @@ export async function removeIntegrationService(service: IntegrationService): Pro
   if (service === "email") {
     stored.email = { cleared: true, host: "", port: "", secure: false, user: "", pass: "" };
   }
-  if (service === "sms") {
-    stored.sms = { cleared: true, accountSid: "", authToken: "", fromNumber: "" };
-  }
   if (service === "stripe") stored.stripe = { cleared: true, secretKey: "" };
   const stillUsed =
     stored.storage?.cleared ||
     stored.email ||
-    stored.sms ||
     stored.stripe;
   if (!stillUsed) {
     await deleteRecord({ profileId: MASTER_PROFILE_ID }, recordId());

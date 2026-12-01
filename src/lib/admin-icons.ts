@@ -14,6 +14,8 @@ export type AdminIconName =
   | "clock"
   | "user-plus"
   | "pencil"
+  | "plus"
+  | "grip"
   | "trash"
   | "chevron-down"
   | "chevron-left"
@@ -24,7 +26,9 @@ export type AdminIconName =
   | "eye"
   | "eye-off"
   | "menu"
-  | "shield";
+  | "shield"
+  | "x-circle"
+  | "negotiate";
 
 export type DataBinIconName = Extract<
   AdminIconName,

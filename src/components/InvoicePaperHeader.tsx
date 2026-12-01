@@ -19,7 +19,7 @@ export default function InvoicePaperHeader({
       />
       <div className="doc-masthead-meta">
         <p className="doc-heading">{docType}</p>
-        <h1 className="mt-1 text-2xl font-semibold tracking-tight text-zinc-900 sm:text-3xl">
+        <h1 className="doc-project-title mt-0.5 text-xl font-semibold tracking-tight text-zinc-900">
           {projectName || "Untitled Project"}
         </h1>
       </div>

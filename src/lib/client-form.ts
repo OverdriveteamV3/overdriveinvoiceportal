@@ -2,7 +2,9 @@ export type ClientFormData = {
   clientName: string;
   companyName: string;
   email: string;
+  emails: string[];
   phone: string;
+  phones: string[];
   url: string;
   profileImage: string;
   addressLine1: string;
@@ -16,7 +18,9 @@ export const EMPTY_CLIENT_FORM: ClientFormData = {
   clientName: "",
   companyName: "",
   email: "",
+  emails: [],
   phone: "",
+  phones: [],
   url: "",
   profileImage: "",
   addressLine1: "",
@@ -25,6 +29,22 @@ export const EMPTY_CLIENT_FORM: ClientFormData = {
   state: "",
   zipCode: "",
 };
+
+export function extraContactValues(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  return value.map((item) => String(item ?? "").trim()).filter(Boolean);
+}
+
+export function savedContactFields(form: Pick<ClientFormData, "email" | "emails" | "phone" | "phones">) {
+  const emails = [form.email, ...form.emails].map((value) => value.trim()).filter(Boolean);
+  const phones = [form.phone, ...form.phones].map((value) => value.trim()).filter(Boolean);
+  return {
+    email: emails[0] ?? "",
+    emails: emails.slice(1),
+    phone: phones[0] ?? "",
+    phones: phones.slice(1),
+  };
+}
 
 export type ClientAddressFields = Pick<
   ClientFormData,
@@ -49,6 +69,23 @@ export function formatClientAddress(
 
 export function hasClientAddress(address: Partial<ClientAddressFields>): boolean {
   return Boolean(formatClientAddress(address));
+}
+
+export function formatBudget(value: string): string {
+  const cleaned = value.replace(/[^\d.]/g, "");
+  if (!cleaned) return "";
+  const dot = cleaned.indexOf(".");
+  const wholeDigits = (dot === -1 ? cleaned : cleaned.slice(0, dot)).replace(/^0+(?=\d)/, "").slice(0, 7);
+  const fraction = dot === -1 ? "" : cleaned.slice(dot + 1).replace(/\D/g, "").slice(0, 2);
+  const whole = (wholeDigits || "0").replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+  return dot === -1 ? `$${whole}` : `$${whole}.${fraction}`;
+}
+
+export function displayBudget(value: string): string {
+  const trimmed = value.trim();
+  if (!trimmed) return "";
+  const numeric = trimmed.replace(/[$,]/g, "");
+  return /^\d+(\.\d{0,2})?$/.test(numeric) ? formatBudget(trimmed) : trimmed;
 }
 
 export function formatPhoneNumber(value: string): string {

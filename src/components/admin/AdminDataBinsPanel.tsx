@@ -32,9 +32,13 @@ import {
 } from "@/components/admin/admin-nav";
 import { activityIconName } from "@/lib/admin-icons";
 import type { AdminDashboardStats } from "@/lib/admin-dashboard";
+import { formatMoney } from "@/lib/drafts";
+import { quoteRecordTitle } from "@/lib/storage/dataBins";
 import {
   documentMatchesStatusFilter,
   getDocumentListRowMeta,
+  isQuoteForClosedJob,
+  opportunityIdFromRecord,
   statusTabClass,
   type DocumentStatusFilter,
 } from "@/lib/document-list-meta";
@@ -48,6 +52,8 @@ import {
   deleteStoredRecord,
   fetchBinRecords,
   fetchBinSummaries,
+  STORAGE_CHANGED_EVENT,
+  storeAdminReturnPath,
 } from "@/lib/storage/dbClient";
 
 type AdminDataBinsPanelProps = {
@@ -83,12 +89,44 @@ export default function AdminDataBinsPanel({
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [documentFilter, setDocumentFilter] =
     useState<DocumentStatusFilter>("all");
+  const [lostOpportunityIds, setLostOpportunityIds] = useState<Set<string>>(
+    () => new Set()
+  );
+  const [lostReload, setLostReload] = useState(0);
+  const [returningId, setReturningId] = useState<string | null>(null);
 
   const selectedBin = isDataBinView(activeView) ? activeView : null;
 
   useEffect(() => {
     setDocumentFilter("all");
   }, [selectedBin]);
+
+  useEffect(() => {
+    if (!selectedBin || !isDocumentBin(selectedBin)) return;
+    let stop = false;
+    void fetch("/api/crm/opportunities", { cache: "no-store" })
+      .then((response) => (response.ok ? response.json() : null))
+      .then((body: { opportunities?: Array<{ id?: string; stage?: string }> } | null) => {
+        if (stop || !body) return;
+        const ids = new Set<string>();
+        for (const row of body.opportunities ?? []) {
+          const life = String((row as { lifecycle?: string }).lifecycle ?? "");
+          const closed =
+            row.stage === "closed_lost" ||
+            life === "cancelled" ||
+            life === "denied" ||
+            life === "declined_by_client";
+          if (closed && row.id) ids.add(row.id);
+        }
+        setLostOpportunityIds(ids);
+      })
+      .catch(() => {
+        if (!stop) setLostOpportunityIds(new Set());
+      });
+    return () => {
+      stop = true;
+    };
+  }, [selectedBin, lostReload]);
 
   const documentFilterOptions = useMemo((): Array<{
     id: DocumentStatusFilter;
@@ -119,10 +157,18 @@ export default function AdminDataBinsPanel({
 
   const filteredDocumentRecords = useMemo(() => {
     if (!selectedBin || !isDocumentBin(selectedBin)) return records;
-    return records.filter((record) =>
-      documentMatchesStatusFilter(record, documentFilter)
-    );
-  }, [documentFilter, records, selectedBin]);
+    return records.filter((record) => {
+      if (isQuoteForClosedJob(record, lostOpportunityIds)) return false;
+      return documentMatchesStatusFilter(record, documentFilter, lostOpportunityIds);
+    });
+  }, [documentFilter, lostOpportunityIds, records, selectedBin]);
+
+  const documentListTotal = useMemo(() => {
+    if (selectedBin !== "drafts" && selectedBin !== "quotes" && selectedBin !== "documents") return 0;
+    return filteredDocumentRecords.reduce((sum, record) => {
+      return sum + getDocumentListRowMeta(record, lostOpportunityIds).grandTotal;
+    }, 0);
+  }, [filteredDocumentRecords, lostOpportunityIds, selectedBin]);
 
   useEffect(() => {
     setActiveView(initialView);
@@ -135,6 +181,14 @@ export default function AdminDataBinsPanel({
     const data = await fetchBinSummaries();
     setBins(data.bins);
   }, []);
+
+  useEffect(() => {
+    function onStorageChanged() {
+      void loadBins();
+    }
+    window.addEventListener(STORAGE_CHANGED_EVENT, onStorageChanged);
+    return () => window.removeEventListener(STORAGE_CHANGED_EVENT, onStorageChanged);
+  }, [loadBins]);
 
   const loadRecords = useCallback(async (binId: DataBinId) => {
     const data = await fetchBinRecords(binId);
@@ -171,7 +225,7 @@ export default function AdminDataBinsPanel({
     router.replace(adminViewPath(binId, from));
     setLoading(true);
     try {
-      await loadRecords(binId);
+      await Promise.all([loadBins(), loadRecords(binId)]);
     } finally {
       setLoading(false);
     }
@@ -421,15 +475,42 @@ export default function AdminDataBinsPanel({
                   </div>
                 ) : null}
               </div>
-              {activeView === "clients" ? (
-                <button
-                  type="button"
-                  onClick={() => setClientModalOpen(true)}
-                  className="btn shrink-0 text-xs"
-                >
-                  + Add new client
-                </button>
-              ) : null}
+              <div className="flex shrink-0 items-center gap-4">
+                {activeView === "drafts" || activeView === "quotes" || activeView === "documents" ? (
+                  <p className="text-right">
+                    <span className="block text-[10px] font-semibold uppercase tracking-[0.07em] text-zinc-500">
+                      Total
+                    </span>
+                    <span className="text-xl font-bold tabular-nums tracking-tight text-zinc-900">
+                      {formatMoney(documentListTotal)}
+                    </span>
+                  </p>
+                ) : null}
+                {activeView === "clients" ? (
+                  <button
+                    type="button"
+                    onClick={() => setClientModalOpen(true)}
+                    className="btn shrink-0 text-xs"
+                  >
+                    + Add new client
+                  </button>
+                ) : activeView === "quotes" || activeView === "documents" ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      storeAdminReturnPath();
+                      router.push(
+                        activeView === "documents"
+                          ? "/invoice?doc=invoice"
+                          : "/invoice?doc=quote"
+                      );
+                    }}
+                    className="btn shrink-0 text-xs"
+                  >
+                    {activeView === "documents" ? "+ New invoice" : "+ New quote"}
+                  </button>
+                ) : null}
+              </div>
             </div>
           )}
 
@@ -499,7 +580,7 @@ export default function AdminDataBinsPanel({
                 ) : (
                 <ul className="space-y-2">
                   {filteredDocumentRecords.map((record) => {
-                    const rowMeta = getDocumentListRowMeta(record);
+                    const rowMeta = getDocumentListRowMeta(record, lostOpportunityIds);
                     const iconName = activityIconName(
                       record.binId === "quotes"
                         ? "Quote"
@@ -523,7 +604,9 @@ export default function AdminDataBinsPanel({
                           </span>
                           <span className="admin-client-info">
                             <span className="admin-client-name">
-                              {record.label}
+                              {record.binId === "quotes"
+                                ? quoteRecordTitle(record.data, record.label)
+                                : record.label}
                             </span>
                             <span className="admin-client-meta">
                               {rowMeta.metaLine}
@@ -538,6 +621,36 @@ export default function AdminDataBinsPanel({
                             className="admin-client-chevron"
                           />
                         </button>
+                        {selectedBin === "drafts" && rowMeta.status === "Lost" ? (
+                          <button
+                            type="button"
+                            className="btn shrink-0 text-xs"
+                            disabled={returningId === record.id}
+                            onClick={() => {
+                              const opportunityId = opportunityIdFromRecord(record);
+                              if (!opportunityId) return;
+                              setReturningId(record.id);
+                              void fetch(`/api/crm/opportunities/${opportunityId}`, {
+                                method: "POST",
+                                headers: { "Content-Type": "application/json" },
+                                body: JSON.stringify({ action: "return" }),
+                              })
+                                .then(async (response) => {
+                                  if (!response.ok) {
+                                    const body = (await response.json().catch(() => null)) as { error?: string } | null;
+                                    setMessage(body?.error || "Could not return this job to the pipeline.");
+                                    return;
+                                  }
+                                  setMessage("Returned to the pipeline. It can enter from New again.");
+                                  setLostReload((value) => value + 1);
+                                })
+                                .catch(() => setMessage("Could not return this job to the pipeline."))
+                                .finally(() => setReturningId(null));
+                            }}
+                          >
+                            {returningId === record.id ? "Sending…" : "To pipeline"}
+                          </button>
+                        ) : null}
                         <button
                           type="button"
                           onClick={() => void handleDocumentQuickDelete(record)}

@@ -3,16 +3,21 @@
 import Image from "next/image";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import InvoicePaperFooter from "@/components/InvoicePaperFooter";
 import InvoicePaperHeader from "@/components/InvoicePaperHeader";
 import EmailSetupNotice from "@/components/EmailSetupNotice";
-import SmsSetupNotice from "@/components/SmsSetupNotice";
 import CatalogLineItemPicker from "@/components/CatalogLineItemPicker";
 import CatalogSystemPicker from "@/components/CatalogSystemPicker";
 import ClientNameAutocomplete from "@/components/ClientNameAutocomplete";
 import ClientAddressFields from "@/components/ClientAddressFields";
 import {
+  stackHasRecurring,
+  stackLines,
+  systemLines,
+  laborSummary,
+  emptySystemLine,
+  type SystemLine,
   createDefaultState,
   calculateDraftTotals,
   formatMoney as money,
@@ -27,8 +32,12 @@ import {
   type TaxRatePercent,
 } from "@/lib/drafts";
 import {
+  type CatalogGroup,
   type CatalogLineItem,
+  catalogGroupsFromRecords,
+  catalogGroupTotal,
   catalogLineItemsFromRecords,
+  catalogStackItemsFromRecords,
 } from "@/lib/catalog-line-items";
 import {
   type CatalogSystem,
@@ -42,7 +51,6 @@ import {
 import type { StoredRecord } from "@/lib/storage/dataBins";
 import { downloadPdf as exportPdf } from "@/lib/pdf-export";
 import { sendInvoiceEmail } from "@/lib/invoice-email-html";
-import { sendInvoiceSms } from "@/lib/invoice-sms";
 import {
   fetchBinRecords,
   finalizeCompletedInvoice,
@@ -81,13 +89,38 @@ function formatPhoneNumber(value: string): string {
   return `(${digits.slice(0, 3)}) ${digits.slice(3, 6)}-${digits.slice(6)}`;
 }
 
+let nextLineId = Date.now();
+
+function createLineId(): number {
+  nextLineId += 1;
+  return nextLineId;
+}
+
 export default function InvoiceSystem() {
   const router = useRouter();
   const searchParams = useSearchParams();
   const draftParam = searchParams.get("draft");
+  const docParam = searchParams.get("doc");
   const opportunityId = searchParams.get("opportunity");
+  const opportunityRef = useRef<string | null>(null);
+  const seenOpportunityId = useRef(opportunityId ?? "");
+  if (seenOpportunityId.current !== (opportunityId ?? "")) {
+    seenOpportunityId.current = opportunityId ?? "";
+    opportunityRef.current = null;
+  }
+  const linkedOpportunityId = opportunityRef.current || opportunityId || "";
 
   const [initialDraft] = useState(() => {
+    const requestedDocType: DocType | null =
+      docParam === "invoice" ? "Invoice" : docParam === "quote" ? "Quote" : null;
+    if (requestedDocType) {
+      loadOpenedSubmission();
+      return {
+        state: createDefaultState(requestedDocType),
+        draftId: null as string | null,
+      };
+    }
+
     const opened = loadOpenedSubmission();
     if (opened) return opened;
 
@@ -105,17 +138,20 @@ export default function InvoiceSystem() {
   const [toast, setToast] = useState<Toast>(null);
   const [isExporting, setIsExporting] = useState(false);
   const [isSendingEmail, setIsSendingEmail] = useState(false);
-  const [isSendingSms, setIsSendingSms] = useState(false);
   const [isGeneratingInvoice, setIsGeneratingInvoice] = useState(false);
   const [isSavingQuote, setIsSavingQuote] = useState(false);
+  const [isSendingToPortal, setIsSendingToPortal] = useState(false);
+  const [isSendingToPipeline, setIsSendingToPipeline] = useState(false);
+  const [portalSendNote, setPortalSendNote] = useState("");
   const [isConverting, setIsConverting] = useState(false);
   const [showExitPrompt, setShowExitPrompt] = useState(false);
   const [emailConfigured, setEmailConfigured] = useState<boolean | null>(null);
   const [emailProductionReady, setEmailProductionReady] = useState<boolean | null>(
     null
   );
-  const [smsConfigured, setSmsConfigured] = useState<boolean | null>(null);
   const [catalogItems, setCatalogItems] = useState<CatalogLineItem[]>([]);
+  const [catalogGroups, setCatalogGroups] = useState<CatalogGroup[]>([]);
+  const [stackCatalogItems, setStackCatalogItems] = useState<CatalogLineItem[]>([]);
   const [catalogSystems, setCatalogSystems] = useState<CatalogSystem[]>([]);
   const [catalogLoading, setCatalogLoading] = useState(true);
   const [catalogClients, setCatalogClients] = useState<CatalogClient[]>([]);
@@ -132,6 +168,8 @@ export default function InvoiceSystem() {
     deposit,
     notes,
   } = state;
+  const stack = stackLines(state);
+  const systems = systemLines(state);
 
   useEffect(() => {
     setAdminReturnPath(getAdminReturnPath());
@@ -150,6 +188,8 @@ export default function InvoiceSystem() {
       .then((data: { records?: StoredRecord[] }) => {
         if (!active) return;
         setCatalogItems(catalogLineItemsFromRecords(data.records ?? []));
+        setCatalogGroups(catalogGroupsFromRecords(data.records ?? []));
+        setStackCatalogItems(catalogStackItemsFromRecords(data.records ?? []));
       })
       .catch(() => {
         if (active) setCatalogItems([]);
@@ -183,6 +223,8 @@ export default function InvoiceSystem() {
 
   const {
     serviceSubtotal,
+    stackSubtotal,
+    recurringTotal,
     laborTotal,
     subtotal,
     taxAmount,
@@ -216,7 +258,7 @@ export default function InvoiceSystem() {
   const updateService = (
     id: number,
     field: keyof ServiceItem,
-    value: string | number
+    value: string | number | boolean
   ) => {
     setState((prev) => ({
       ...prev,
@@ -232,7 +274,7 @@ export default function InvoiceSystem() {
       services: [
         ...prev.services,
         {
-          id: Date.now(),
+          id: createLineId(),
           service: "",
           description: "",
           quantity: 1,
@@ -272,6 +314,99 @@ export default function InvoiceSystem() {
     }));
   };
 
+  const commitSystems = (prev: DraftState, lines: SystemLine[]): DraftState => {
+    const summary = laborSummary(lines);
+    return {
+      ...prev,
+      systems: lines,
+      laborTitle: summary.laborTitle,
+      laborHours: summary.laborHours,
+      laborRate: summary.laborRate,
+    };
+  };
+
+  const addSystem = () => {
+    setState((prev) =>
+      commitSystems(prev, [...systemLines(prev), emptySystemLine(createLineId())])
+    );
+  };
+
+  const removeSystem = (id: number) => {
+    setState((prev) => {
+      const lines = systemLines(prev);
+      const next = lines.length > 1 ? lines.filter((line) => line.id !== id) : lines;
+      return commitSystems(prev, next);
+    });
+  };
+
+  const updateSystem = (
+    id: number,
+    field: keyof SystemLine,
+    value: string | number
+  ) => {
+    setState((prev) =>
+      commitSystems(
+        prev,
+        systemLines(prev).map((line) =>
+          line.id === id ? { ...line, [field]: value } : line
+        )
+      )
+    );
+  };
+
+  const addSystemFromCatalog = (catalog: CatalogSystem) => {
+    setState((prev) => {
+      const lines = systemLines(prev);
+      const fields = {
+        title: catalog.title,
+        description: catalog.description,
+        hours: catalog.hours,
+        rate: catalog.rate,
+      };
+      const blank =
+        lines.length === 1 &&
+        lines[0] &&
+        !lines[0].title.trim() &&
+        !lines[0].description.trim() &&
+        lines[0].hours === 0 &&
+        lines[0].rate === 0;
+      const next =
+        blank && lines[0]
+          ? [{ ...lines[0], ...fields }]
+          : [...lines, { id: createLineId(), ...fields }];
+      return commitSystems(prev, next);
+    });
+  };
+
+  const applyQuoteGroup = (group: CatalogGroup) => {
+    setState((prev) => {
+      const place = (lines: ServiceItem[], item: CatalogGroup["items"][number], stack: boolean) => {
+        const fields = {
+          service: item.service,
+          description: item.description,
+          quantity: item.quantity,
+          unitPrice: item.unitPrice,
+          ...(stack ? { recurring: item.recurring === true } : {}),
+        };
+        const blank =
+          lines.length === 1 &&
+          lines[0] &&
+          !lines[0].service.trim() &&
+          !lines[0].description.trim() &&
+          lines[0].unitPrice === 0;
+        if (blank && lines[0]) return [{ ...lines[0], ...fields }];
+        return [...lines, { id: createLineId(), ...fields }];
+      };
+      let services = prev.services;
+      let stack = stackLines(prev);
+      for (const item of group.items) {
+        if (item.kind === "stack") stack = place(stack, item, true);
+        else services = place(services, item, false);
+      }
+      return { ...prev, services, stack };
+    });
+  };
+
   const addServiceFromCatalog = (catalog: CatalogLineItem) => {
     setState((prev) => {
       const catalogFields = {
@@ -303,7 +438,7 @@ export default function InvoiceSystem() {
       if (prev.services.length === 0) {
         return {
           ...prev,
-          services: [{ id: Date.now(), ...catalogFields }],
+          services: [{ id: createLineId(), ...catalogFields }],
         };
       }
 
@@ -311,8 +446,105 @@ export default function InvoiceSystem() {
         ...prev,
         services: [
           ...prev.services,
-          { id: Date.now(), ...catalogFields },
+          { id: createLineId(), ...catalogFields },
         ],
+      };
+    });
+  };
+
+  const currentStack = (prev: DraftState) => stackLines(prev);
+
+  const updateStack = (
+    id: number,
+    field: keyof ServiceItem,
+    value: string | number | boolean
+  ) => {
+    setState((prev) => ({
+      ...prev,
+      stack: currentStack(prev).map((item) =>
+        item.id === id ? { ...item, [field]: value } : item
+      ),
+    }));
+  };
+
+  const addStack = () => {
+    setState((prev) => ({
+      ...prev,
+      stack: [
+        ...currentStack(prev),
+        {
+          id: createLineId(),
+          service: "",
+          description: "",
+          quantity: 1,
+          unitPrice: 0,
+        },
+      ],
+    }));
+  };
+
+  const removeStack = (id: number) => {
+    setState((prev) => {
+      const lines = currentStack(prev);
+      return {
+        ...prev,
+        stack:
+          lines.length > 1 ? lines.filter((item) => item.id !== id) : lines,
+      };
+    });
+  };
+
+  const applyCatalogToStack = (
+    serviceId: number,
+    catalog: CatalogLineItem
+  ) => {
+    setState((prev) => ({
+      ...prev,
+      stack: currentStack(prev).map((item) =>
+        item.id === serviceId
+          ? {
+              ...item,
+              service: catalog.service,
+              description: catalog.description,
+              quantity: catalog.quantity,
+              unitPrice: catalog.unitPrice,
+              recurring: catalog.recurring === true,
+            }
+          : item
+      ),
+    }));
+  };
+
+  const addStackFromCatalog = (catalog: CatalogLineItem) => {
+    setState((prev) => {
+      const lines = currentStack(prev);
+      const catalogFields = {
+        service: catalog.service,
+        description: catalog.description,
+        quantity: catalog.quantity,
+        unitPrice: catalog.unitPrice,
+        recurring: catalog.recurring === true,
+      };
+      const isBlankRow = (item: ServiceItem) =>
+        !item.service.trim() &&
+        !item.description.trim() &&
+        item.unitPrice === 0;
+      const first = lines[0];
+      const shouldFillFirst =
+        lines.length === 1 && first && isBlankRow(first);
+
+      if (shouldFillFirst && first) {
+        return {
+          ...prev,
+          stack: lines.map((item) =>
+            item.id === first.id ? { ...item, ...catalogFields } : item
+          ),
+        };
+      }
+
+      return {
+        ...prev,
+        stack: [...lines, { id: createLineId(), ...catalogFields }],
       };
     });
   };
@@ -379,15 +611,6 @@ export default function InvoiceSystem() {
         setEmailConfigured(false);
         setEmailProductionReady(false);
       });
-
-    fetch("/api/sms/status", { cache: "no-store" })
-      .then((response) => response.json())
-      .then((data: { configured?: boolean }) => {
-        setSmsConfigured(Boolean(data.configured));
-      })
-      .catch(() => {
-        setSmsConfigured(false);
-      });
   }, []);
 
   const handleSend = async () => {
@@ -411,12 +634,11 @@ export default function InvoiceSystem() {
 
     setIsSendingEmail(true);
     try {
-      const result = await sendInvoiceEmail(state, recipient);
       if (docType === "Quote") {
         const quoteOpportunity =
           window.sessionStorage.getItem("overdrive-quote-opportunity") || opportunityId;
         if (quoteOpportunity) {
-          await fetch(`/api/crm/opportunities/${quoteOpportunity}`, {
+          const stageResponse = await fetch(`/api/crm/opportunities/${quoteOpportunity}`, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
@@ -425,7 +647,14 @@ export default function InvoiceSystem() {
               reason: "Quote emailed to the client",
             }),
           });
+          if (!stageResponse.ok) {
+            const stageBody = (await stageResponse.json().catch(() => ({}))) as { error?: string };
+            throw new Error(stageBody.error || "Acknowledge the stack before sending this quote.");
+          }
         }
+      }
+      const result = await sendInvoiceEmail(state, recipient);
+      if (docType === "Quote") {
         setToast({
           message: `Quote emailed to ${result.to} with PDF attached`,
           type: "success",
@@ -447,53 +676,6 @@ export default function InvoiceSystem() {
       });
     } finally {
       setIsSendingEmail(false);
-    }
-  };
-
-  const handleSms = async () => {
-    const recipient = formatPhoneNumber(client.phone ?? "");
-    if (!recipient) {
-      setToast({
-        message: "Enter a client phone number to send SMS",
-        type: "error",
-      });
-      return;
-    }
-
-    if (smsConfigured === false) {
-      setToast({
-        message:
-          "Add TWILIO_AUTH_TOKEN and TWILIO_PHONE_NUMBER in Vercel — see the setup banner below",
-        type: "error",
-      });
-      return;
-    }
-
-    setIsSendingSms(true);
-    try {
-      const result = await sendInvoiceSms(state);
-      if (docType === "Quote") {
-        setToast({
-          message: `Quote texted to ${recipient}`,
-          type: "success",
-        });
-      } else {
-        setToast({
-          message: result.paymentIncluded
-            ? `Invoice texted to ${recipient} with Stripe payment link`
-            : `Invoice texted to ${recipient}`,
-          type: "success",
-        });
-      }
-    } catch (error) {
-      console.error("SMS send failed:", error);
-      setToast({
-        message:
-          error instanceof Error ? error.message : "Failed to send SMS",
-        type: "error",
-      });
-    } finally {
-      setIsSendingSms(false);
     }
   };
 
@@ -521,6 +703,230 @@ export default function InvoiceSystem() {
       setToast({ message: "Failed to save invoice to dashboard", type: "error" });
     } finally {
       setIsGeneratingInvoice(false);
+    }
+  };
+
+  const handleSendQuoteToClient = async () => {
+    if (state.docType !== "Quote" || !linkedOpportunityId) return;
+    const recipient = client.email.trim();
+    if (!recipient) {
+      setPortalSendNote("Enter a client email address before sending the quote.");
+      return;
+    }
+    if (grandTotal <= 0) {
+      setPortalSendNote("Add a price before sending the quote to the client.");
+      return;
+    }
+
+    setIsSendingToPortal(true);
+    setPortalSendNote("");
+    try {
+      const { draftId } = await finalizeCompletedQuote(state, currentDraftId);
+      setCurrentDraftId(draftId);
+      const expires = new Date();
+      expires.setUTCDate(expires.getUTCDate() + 14);
+      const quoteBody = {
+        state,
+        legacyRecordId: `quote-${draftId}`,
+        depositType: "percent",
+        depositPercent: 50,
+        revisionAllowance: 3,
+        expiresOn: expires.toISOString().slice(0, 10),
+        scopeSummary: notes.trim() || client.projectName,
+        scheduleNotes: "3–5 business days after the deposit is paid.",
+        terms: "50% deposit to start. 50% before launch. Three revision rounds included.",
+      };
+      const postQuote = (id: string) =>
+        fetch("/api/crm/quotes", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ ...quoteBody, opportunityId: id }),
+        });
+      const errorText = async (response: Response, fallback: string) => {
+        const payload = (await response.json().catch(() => ({}))) as { error?: string };
+        return payload.error || fallback;
+      };
+
+      let targetId = linkedOpportunityId;
+      let versionResponse = await postQuote(targetId);
+      if (!versionResponse.ok) {
+        const message = await errorText(versionResponse, "The quote was not saved.");
+        if (!/not found/i.test(message)) throw new Error(message);
+        const createdResponse = await fetch("/api/crm/opportunities", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            displayName: client.clientName.trim() || recipient,
+            title: client.projectName.trim() || "Project",
+            email: recipient,
+            phone: client.phone,
+            companyName: client.companyName,
+            source: "manual",
+            serviceInterest: services.find((item) => item.service.trim())?.service ?? "",
+          }),
+        });
+        if (!createdResponse.ok) {
+          throw new Error(await errorText(createdResponse, "The job could not be opened."));
+        }
+        const created = (await createdResponse.json()) as { opportunityId?: string };
+        if (!created.opportunityId) throw new Error("The job could not be opened.");
+        targetId = created.opportunityId;
+        opportunityRef.current = targetId;
+        window.history.replaceState(null, "", `/invoice?opportunity=${targetId}`);
+        versionResponse = await postQuote(targetId);
+        if (!versionResponse.ok) {
+          throw new Error(await errorText(versionResponse, "The quote was not saved."));
+        }
+      }
+
+      const stageResponse = await fetch(`/api/crm/opportunities/${targetId}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "stage",
+          stage: "quote_sent",
+          reason: "Quote sent to the client portal",
+        }),
+      });
+      if (!stageResponse.ok) {
+        throw new Error(await errorText(stageResponse, "Acknowledge the stack before sending this quote."));
+      }
+      const sent = `Quote sent to ${recipient}. The price is on that client's portal.`;
+      setPortalSendNote(sent);
+      setToast({ message: sent, type: "success" });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "Could not send the quote.";
+      setPortalSendNote(message);
+      setToast({ message, type: "error" });
+    } finally {
+      setIsSendingToPortal(false);
+    }
+  };
+
+  const handleSendToPipeline = async () => {
+    const name = client.clientName.trim();
+    const title = client.projectName.trim();
+    if (!name || !title) {
+      setToast({
+        message: "Add a client name and project name before sending to the pipeline.",
+        type: "error",
+      });
+      return;
+    }
+
+    setIsSendingToPipeline(true);
+    try {
+      const errorText = async (response: Response, fallback: string) => {
+        const payload = (await response.json().catch(() => ({}))) as { error?: string };
+        return payload.error || fallback;
+      };
+      let targetId = linkedOpportunityId;
+      const listResponse = await fetch("/api/crm/opportunities", { cache: "no-store" });
+      const list = (await listResponse.json().catch(() => ({}))) as {
+        opportunities?: Array<{
+          id: string;
+          title?: string;
+          stage?: string;
+          archived_at?: string | null;
+          clients?: { display_name?: string } | null;
+        }>;
+      };
+      const opportunities = list.opportunities ?? [];
+      if (!targetId) {
+        const match = opportunities.find((item) => {
+          if (item.archived_at) return false;
+          const sameTitle = (item.title ?? "").trim().toLowerCase() === title.toLowerCase();
+          const sameName = (item.clients?.display_name ?? "").trim().toLowerCase() === name.toLowerCase();
+          return sameTitle && sameName;
+        });
+        targetId = match?.id ?? "";
+      }
+      if (!targetId) {
+        const createdResponse = await fetch("/api/crm/opportunities", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            displayName: name,
+            title,
+            email: client.email.trim(),
+            phone: client.phone,
+            companyName: client.companyName,
+            website: client.url,
+            source: "manual",
+            serviceInterest: services.find((item) => item.service.trim())?.service ?? "",
+            description: notes.trim(),
+            estimatedValue: grandTotal,
+          }),
+        });
+        if (!createdResponse.ok) {
+          throw new Error(await errorText(createdResponse, "The job could not be added to the pipeline."));
+        }
+        const created = (await createdResponse.json()) as { opportunityId?: string };
+        if (!created.opportunityId) throw new Error("The job could not be added to the pipeline.");
+        targetId = created.opportunityId;
+        opportunityRef.current = targetId;
+        window.sessionStorage.setItem("overdrive-quote-opportunity", targetId);
+        window.history.replaceState(null, "", `/invoice?opportunity=${targetId}`);
+      }
+
+      const current = opportunities.find((item) => item.id === targetId)?.stage ?? "";
+      if (current === "closed_won" || current === "closed_lost") {
+        setToast({ message: "This job is already closed on the pipeline.", type: "success" });
+        return;
+      }
+      if (current !== "new_lead") {
+        const stageResponse = await fetch(`/api/crm/opportunities/${targetId}`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            action: "stage",
+            stage: "new_lead",
+            reason: "Sent to leads from the quote editor",
+          }),
+        });
+        if (!stageResponse.ok) {
+          throw new Error(await errorText(stageResponse, "The job could not be moved to leads."));
+        }
+      }
+
+      const quotesResponse = await fetch("/api/storage/bins/quotes", { cache: "no-store" });
+      const quotesBody = (await quotesResponse.json().catch(() => ({}))) as {
+        records?: Array<{ id: string; data?: Record<string, unknown> }>;
+      };
+      const docIds = new Set<string>();
+      if (currentDraftId) docIds.add(currentDraftId);
+      if (targetId) docIds.add(targetId);
+      for (const record of quotesBody.records ?? []) {
+        const data = record.data ?? {};
+        const draftId = String(data.draftId ?? "");
+        const linked = String(data.opportunityId ?? "");
+        const number = String(data.documentNumber ?? "");
+        const matches =
+          linked === targetId ||
+          (currentDraftId && (draftId === currentDraftId || record.id === `quote-${currentDraftId}`)) ||
+          record.id === `quote-${targetId}` ||
+          (client.documentNumber && number === client.documentNumber);
+        if (!matches) continue;
+        if (draftId) docIds.add(draftId);
+        if (record.id.startsWith("quote-")) docIds.add(record.id.slice("quote-".length));
+      }
+      await Promise.all(
+        [...docIds].map((id) =>
+          fetch(`/api/storage/documents/${encodeURIComponent(id)}`, { method: "DELETE" })
+        )
+      );
+
+      setToast({
+        message: "Sent to leads on the pipeline.",
+        type: "success",
+      });
+    } catch (error) {
+      setToast({
+        message: error instanceof Error ? error.message : "Could not send this job to the pipeline.",
+        type: "error",
+      });
+    } finally {
+      setIsSendingToPipeline(false);
     }
   };
 
@@ -679,8 +1085,9 @@ export default function InvoiceSystem() {
 
       <div className="app-body">
         {/* Invoice document — exported to PDF */}
-        <article id="invoice-preview" className="paper">
+        <article id="invoice-preview" className="paper paper-letter">
           <div className="paper-inner">
+            <div className="paper-flow">
             <InvoicePaperHeader
               docType={docType}
               projectName={client.projectName}
@@ -712,29 +1119,27 @@ export default function InvoiceSystem() {
                       }
                     />
                   </Field>
-                  <div className="grid grid-cols-2 gap-1.5">
-                    <Field label="Email" compact>
-                      <input
-                        className="field field-compact"
-                        type="email"
-                        placeholder="email@company.com"
-                        value={client.email}
-                        onChange={(e) => updateClient("email", e.target.value)}
-                      />
-                    </Field>
-                    <Field label="Phone" compact>
-                      <input
-                        className="field field-compact"
-                        type="tel"
-                        inputMode="tel"
-                        placeholder="(555) 123-4567"
-                        value={formatPhoneNumber(client.phone ?? "")}
-                        onChange={(e) =>
-                          updateClient("phone", formatPhoneNumber(e.target.value))
-                        }
-                      />
-                    </Field>
-                  </div>
+                  <Field label="Email" compact>
+                    <input
+                      className="field field-compact"
+                      type="email"
+                      placeholder="email@company.com"
+                      value={client.email}
+                      onChange={(e) => updateClient("email", e.target.value)}
+                    />
+                  </Field>
+                  <Field label="Phone" compact>
+                    <input
+                      className="field field-compact"
+                      type="tel"
+                      inputMode="tel"
+                      placeholder="(555) 123-4567"
+                      value={formatPhoneNumber(client.phone ?? "")}
+                      onChange={(e) =>
+                        updateClient("phone", formatPhoneNumber(e.target.value))
+                      }
+                    />
+                  </Field>
                   <Field label="Website" compact>
                     <input
                       className="field field-compact"
@@ -747,6 +1152,7 @@ export default function InvoiceSystem() {
                 </div>
               </div>
 
+              <div className="invoice-meta-aside">
               <div className="invoice-meta-card">
                 <p className="invoice-meta-card-title">Address</p>
                 <ClientAddressFields
@@ -802,115 +1208,134 @@ export default function InvoiceSystem() {
                       />
                     </Field>
                   </div>
-                  <Field label="Tax Rate" compact>
+                  <div className="block min-w-0">
+                    <span className="doc-label text-[9px]">Tax Rate</span>
                     <TaxRatePills
                       value={normalizeTaxRate(taxRate)}
                       onChange={(rate) =>
                         setState((prev) => ({ ...prev, taxRate: rate }))
                       }
                     />
-                  </Field>
+                  </div>
                 </div>
+              </div>
               </div>
             </div>
 
             <div className="paper-divider" />
+            </div>
 
-            {/* Services */}
-            <div>
-              <div className="mb-4 flex items-center justify-between gap-3">
-                <p className="doc-heading section-accent-title">Line Items</p>
+            <QuoteLines
+              section="lines"
+              title="Line Items"
+              addLabel="+ Add line item"
+              items={services}
+              catalogItems={catalogItems}
+              catalogLoading={catalogLoading}
+              onAdd={addService}
+              onRemove={removeService}
+              onUpdate={updateService}
+              onApplyCatalog={applyCatalogToService}
+              onAddFromCatalog={addServiceFromCatalog}
+              groups={catalogGroups}
+              onApplyGroup={applyQuoteGroup}
+            />
+
+            <QuoteLines
+              section="stack"
+              title="Stack"
+              addLabel="+ Add stack item"
+              items={stack}
+              catalogItems={stackCatalogItems}
+              catalogLoading={catalogLoading}
+              pickerLabel="Pick a stack item"
+              className="mt-1.5"
+              onAdd={addStack}
+              onRemove={removeStack}
+              onUpdate={updateStack}
+              onApplyCatalog={applyCatalogToStack}
+              onAddFromCatalog={addStackFromCatalog}
+            />
+
+            <div className="paper-flow">
+            <div className="paper-divider" />
+
+            <div data-system-section>
+              <div className="mb-2 flex items-center justify-between gap-3" data-line-head>
+                <p className="doc-heading section-accent-title">Systems | Applications</p>
                 <div className="flex items-center gap-2 no-print">
-                  <CatalogLineItemPicker
-                    items={catalogItems}
+                  <CatalogSystemPicker
+                    items={catalogSystems}
                     loading={catalogLoading}
-                    onSelect={addServiceFromCatalog}
+                    onSelect={addSystemFromCatalog}
                   />
-                  <button type="button" onClick={addService} className="btn-add">
-                    + Add line item
+                  <button type="button" onClick={addSystem} className="btn-add">
+                    + Add system
                   </button>
                 </div>
               </div>
-
               <div className="hidden md:block">
                 <table className="line-items">
                   <thead>
                     <tr>
-                      <th className="w-[22%]">Item</th>
-                      <th className="w-[34%]">Description</th>
-                      <th className="w-[10%]">Qty</th>
-                      <th className="w-[16%]">Rate</th>
+                      <th className="w-[28%]">System</th>
+                      <th className="w-[32%]">Description</th>
+                      <th className="w-[12%]">Hours</th>
+                      <th className="w-[14%]">Rate</th>
                       <th className="w-[14%] text-right">Amount</th>
                       <th className="w-[4%]" />
                     </tr>
                   </thead>
                   <tbody>
-                    {services.map((item) => (
-                      <tr key={item.id}>
+                    {systems.map((line) => (
+                      <tr key={line.id}>
                         <td>
-                          <div className="flex items-center gap-1.5">
-                            <CatalogLineItemPicker
-                              variant="table"
-                              items={catalogItems}
-                              loading={catalogLoading}
-                              onSelect={(catalog) =>
-                                applyCatalogToService(item.id, catalog)
-                              }
-                            />
-                            <input
-                              className="field-table min-w-0 flex-1"
-                              placeholder="Service"
-                              value={item.service}
-                              onChange={(e) =>
-                                updateService(item.id, "service", e.target.value)
-                              }
-                            />
-                          </div>
+                          <input
+                            className="field-table"
+                            placeholder="System"
+                            value={line.title}
+                            onChange={(event) => updateSystem(line.id, "title", event.target.value)}
+                          />
                         </td>
                         <td>
                           <input
                             className="field-table"
                             placeholder="Description"
-                            value={item.description}
-                            onChange={(e) =>
-                              updateService(item.id, "description", e.target.value)
+                            value={line.description}
+                            onChange={(event) =>
+                              updateSystem(line.id, "description", event.target.value)
                             }
                           />
                         </td>
                         <td>
                           <input
-                            className="field-table w-16"
+                            className="field-table text-center"
                             type="number"
                             min={0}
-                            value={item.quantity || ""}
-                            onChange={(e) =>
-                              updateService(
-                                item.id,
-                                "quantity",
-                                Number(e.target.value)
-                              )
+                            step={1}
+                            aria-label="Hours"
+                            value={line.hours || ""}
+                            onChange={(event) =>
+                              updateSystem(line.id, "hours", Number(event.target.value))
                             }
                           />
                         </td>
                         <td>
                           <CurrencyInput
                             variant="table"
-                            value={item.unitPrice}
-                            onChange={(v) =>
-                              updateService(item.id, "unitPrice", v)
-                            }
+                            value={line.rate}
+                            onChange={(value) => updateSystem(line.id, "rate", value)}
                           />
                         </td>
-                        <td className="text-right">
-                          <span className="font-medium tabular-nums text-zinc-800">
-                            {money(item.quantity * item.unitPrice)}
-                          </span>
+                        <td className="text-right font-medium tabular-nums text-zinc-900">
+                          {money(line.hours * line.rate)}
                         </td>
-                        <td className="text-right">
+                        <td>
                           <button
                             type="button"
-                            onClick={() => removeService(item.id)}
                             className="btn-ghost no-print"
+                            aria-label={`Remove ${line.title || "system"}`}
+                            onClick={() => removeSystem(line.id)}
                           >
                             ✕
                           </button>
@@ -920,162 +1345,60 @@ export default function InvoiceSystem() {
                   </tbody>
                 </table>
               </div>
-
-              {/* Mobile line items */}
-              <div className="space-y-0 overflow-hidden rounded-lg border border-zinc-200 md:hidden">
-                {services.map((item, index) => (
-                  <div
-                    key={item.id}
-                    className={`space-y-3 border-b border-zinc-100 p-4 last:border-b-0 ${
-                      index % 2 === 0 ? "bg-white" : "bg-zinc-50"
-                    }`}
-                  >
-                    <Field label="Item">
-                      <div className="flex items-center gap-2">
-                        <CatalogLineItemPicker
-                          items={catalogItems}
-                          loading={catalogLoading}
-                          onSelect={(catalog) =>
-                            applyCatalogToService(item.id, catalog)
-                          }
-                        />
-                        <input
-                          className="field min-w-0 flex-1"
-                          value={item.service}
-                          onChange={(e) =>
-                            updateService(item.id, "service", e.target.value)
-                          }
-                        />
-                      </div>
-                    </Field>
-                    <Field label="Description">
+              <div className="space-y-2 md:hidden">
+                {systems.map((line) => (
+                  <div key={line.id} className="rounded-md border border-zinc-200 bg-white p-2">
+                    <input
+                      className="field"
+                      placeholder="System"
+                      value={line.title}
+                      onChange={(event) => updateSystem(line.id, "title", event.target.value)}
+                    />
+                    <input
+                      className="field mt-1.5"
+                      placeholder="Description"
+                      value={line.description}
+                      onChange={(event) => updateSystem(line.id, "description", event.target.value)}
+                    />
+                    <div className="mt-1.5 grid grid-cols-2 gap-2">
                       <input
                         className="field"
-                        value={item.description}
-                        onChange={(e) =>
-                          updateService(item.id, "description", e.target.value)
+                        type="number"
+                        min={0}
+                        step={1}
+                        aria-label="Hours"
+                        placeholder="Hours"
+                        value={line.hours || ""}
+                        onChange={(event) =>
+                          updateSystem(line.id, "hours", Number(event.target.value))
                         }
                       />
-                    </Field>
-                    <div className="grid grid-cols-2 gap-3">
-                      <Field label="Qty">
-                        <input
-                          className="field"
-                          type="number"
-                          min={0}
-                          value={item.quantity || ""}
-                          onChange={(e) =>
-                            updateService(
-                              item.id,
-                              "quantity",
-                              Number(e.target.value)
-                            )
-                          }
-                        />
-                      </Field>
-                      <Field label="Rate">
-                        <CurrencyInput
-                          value={item.unitPrice}
-                          onChange={(v) =>
-                            updateService(item.id, "unitPrice", v)
-                          }
-                        />
-                      </Field>
-                    </div>
-                    <div className="flex items-center justify-between">
-                      <span className="text-[13px] font-medium tabular-nums text-zinc-800">
-                        {money(item.quantity * item.unitPrice)}
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => removeService(item.id)}
-                        className="btn-ghost"
-                      >
-                        Remove
-                      </button>
+                      <CurrencyInput
+                        value={line.rate}
+                        onChange={(value) => updateSystem(line.id, "rate", value)}
+                      />
                     </div>
                   </div>
                 ))}
               </div>
             </div>
 
-            <div className="paper-divider" />
-
             {/* Labor + Totals */}
-            <div className="grid gap-6 lg:grid-cols-2">
+            <div className="mt-2 grid gap-2 lg:grid-cols-2">
               <div className="info-card">
-                <div className="mb-3 flex items-center justify-between gap-3">
-                  <p className="info-card-heading section-accent-title mb-0">
-                    Systems | Applications
-                  </p>
-                  <CatalogSystemPicker
-                    items={catalogSystems}
-                    loading={catalogLoading}
-                    onSelect={(catalog) =>
-                      setState((prev) => ({
-                        ...prev,
-                        laborTitle: catalog.description
-                          ? `${catalog.title} — ${catalog.description}`
-                          : catalog.title,
-                        laborHours: catalog.hours,
-                        laborRate: catalog.rate,
-                      }))
-                    }
-                  />
-                </div>
-                <div className="space-y-3">
-                  <Field label="Description">
-                    <input
-                      className="field"
-                      placeholder="e.g. Development hours"
-                      value={laborTitle}
-                      onChange={(e) =>
-                        setState((prev) => ({
-                          ...prev,
-                          laborTitle: e.target.value,
-                        }))
-                      }
-                    />
-                  </Field>
-                  <div className="grid grid-cols-2 gap-3">
-                    <Field label="Hours">
-                      <input
-                        className="field"
-                        type="number"
-                        min={0}
-                        step={1}
-                        placeholder="0"
-                        value={laborHours || ""}
-                        onChange={(e) =>
-                          setState((prev) => ({
-                            ...prev,
-                            laborHours: Number(e.target.value),
-                          }))
-                        }
-                      />
-                    </Field>
-                    <Field label="Rate">
-                      <CurrencyInput
-                        value={laborRate}
-                        onChange={(v) =>
-                          setState((prev) => ({ ...prev, laborRate: v }))
-                        }
-                      />
-                    </Field>
+                <p className="info-card-heading section-accent-title">Labor Total</p>
+                <div className="labor-total flex items-center justify-between rounded-md border border-zinc-200 bg-white px-3 py-1.5">
+                  <div>
+                    <p className="text-[11px] font-medium uppercase tracking-wide text-zinc-400">
+                      {systems.length === 1 ? "1 system" : `${systems.length} systems`}
+                    </p>
+                    <p className="mt-0.5 text-xs text-zinc-500">
+                      {laborHours || 0} hrs × {money(laborRate)}
+                    </p>
                   </div>
-                  <div className="flex items-center justify-between rounded-md border border-zinc-200 bg-white px-4 py-3">
-                    <div>
-                      <p className="text-[11px] font-medium uppercase tracking-wide text-zinc-400">
-                        Labor Total
-                      </p>
-                      <p className="mt-0.5 text-xs text-zinc-500">
-                        {laborHours || 0} hrs × {money(laborRate)}
-                      </p>
-                    </div>
-                    <span className="text-base font-semibold tabular-nums text-zinc-900">
-                      {money(laborTotal)}
-                    </span>
-                  </div>
+                  <span className="text-base font-semibold tabular-nums text-zinc-900">
+                    {money(laborTotal)}
+                  </span>
                 </div>
               </div>
 
@@ -1086,6 +1409,13 @@ export default function InvoiceSystem() {
                     label="Services"
                     value={money(serviceSubtotal)}
                   />
+                  <SummaryRow label="Stack" value={money(stackSubtotal)} />
+                  {stackHasRecurring(state) && (
+                    <SummaryRow
+                      label="Recurring charges"
+                      value={money(recurringTotal)}
+                    />
+                  )}
                   <SummaryRow label="Labor" value={money(laborTotal)} />
                   <SummaryRow label="Subtotal" value={money(subtotal)} />
                   <SummaryRow label="Tax" value={money(taxAmount)} />
@@ -1126,9 +1456,9 @@ export default function InvoiceSystem() {
 
             {/* Notes */}
             <div>
-              <p className="doc-heading section-accent-title mb-3">Notes & Terms</p>
+              <p className="doc-heading section-accent-title mb-1.5">Notes & Terms</p>
               <textarea
-                className="field min-h-[96px] resize-y"
+                className="field min-h-[32px] resize-y"
                 placeholder="Payment terms, scope notes, delivery timeline…"
                 value={notes}
                 onChange={(e) =>
@@ -1138,18 +1468,13 @@ export default function InvoiceSystem() {
             </div>
 
             <InvoicePaperFooter />
+            </div>
           </div>
         </article>
 
         {emailProductionReady === false && (
           <div className="mx-auto mt-4 max-w-[816px]">
             <EmailSetupNotice />
-          </div>
-        )}
-
-        {smsConfigured === false && (
-          <div className="mx-auto mt-4 max-w-[816px]">
-            <SmsSetupNotice />
           </div>
         )}
 
@@ -1176,14 +1501,6 @@ export default function InvoiceSystem() {
             className="btn-outline"
           >
             {isSendingEmail ? "Sending…" : "Email"}
-          </button>
-          <button
-            type="button"
-            onClick={handleSms}
-            disabled={isSendingSms}
-            className="btn-outline"
-          >
-            {isSendingSms ? "Sending…" : "SMS"}
           </button>
           {docType === "Quote" && (
             <button
@@ -1215,6 +1532,31 @@ export default function InvoiceSystem() {
               {isConverting ? "Converting…" : "Convert to Invoice"}
             </button>
           )}
+          {docType === "Quote" && (
+            <button
+              type="button"
+              onClick={() => void handleSendToPipeline()}
+              disabled={isSendingToPipeline}
+              className="btn"
+            >
+              {isSendingToPipeline ? "Sending…" : "Send to pipeline"}
+            </button>
+          )}
+          {docType === "Quote" && linkedOpportunityId ? (
+            <button
+              type="button"
+              onClick={handleSendQuoteToClient}
+              disabled={isSendingToPortal}
+              className="btn"
+            >
+              {isSendingToPortal ? "Sending…" : "Send quote to client"}
+            </button>
+          ) : null}
+          {portalSendNote ? (
+            <p className="basis-full text-center text-xs text-zinc-600" role="status">
+              {portalSendNote}
+            </p>
+          ) : null}
         </div>
       </div>
 
@@ -1299,7 +1641,7 @@ function Field({
   );
 }
 
-const TAX_RATE_OPTIONS: TaxRatePercent[] = [0, 7, 8, 9];
+const TAX_RATE_OPTIONS: TaxRatePercent[] = [0, 7, 8.75, 9];
 
 function TaxRatePills({
   value,
@@ -1379,6 +1721,295 @@ function SummaryRow({ label, value }: { label: string; value: string }) {
     <div className="totals-row">
       <span className="totals-row-label">{label}</span>
       <span className="totals-row-value">{value}</span>
+    </div>
+  );
+}
+
+function QuoteLines({
+  title,
+  addLabel,
+  items,
+  catalogItems,
+  catalogLoading,
+  pickerLabel = "Pick a Service",
+  className,
+  section,
+  onAdd,
+  onRemove,
+  onUpdate,
+  onApplyCatalog,
+  onAddFromCatalog,
+  groups = [],
+  onApplyGroup,
+}: {
+  title: string;
+  addLabel: string;
+  items: ServiceItem[];
+  catalogItems: CatalogLineItem[];
+  catalogLoading: boolean;
+  pickerLabel?: string;
+  className?: string;
+  section: "lines" | "stack";
+  onAdd: () => void;
+  onRemove: (id: number) => void;
+  onUpdate: (id: number, field: keyof ServiceItem, value: string | number | boolean) => void;
+  onApplyCatalog: (id: number, catalog: CatalogLineItem) => void;
+  onAddFromCatalog: (catalog: CatalogLineItem) => void;
+  groups?: CatalogGroup[];
+  onApplyGroup?: (group: CatalogGroup) => void;
+}) {
+  const isStack = section === "stack";
+  const [groupsOpen, setGroupsOpen] = useState(false);
+
+  return (
+    <div
+      className={className}
+      {...(section === "lines"
+        ? { "data-line-section": "" }
+        : { "data-stack-section": "" })}
+    >
+      <div className="mb-2 flex items-center justify-between gap-3" data-line-head>
+        <p className="doc-heading section-accent-title">{title}</p>
+        <div className="flex items-center gap-2 no-print">
+          {onApplyGroup && (
+            <div className="relative">
+              <button
+                type="button"
+                className="btn-add"
+                aria-expanded={groupsOpen}
+                onClick={() => setGroupsOpen((open) => !open)}
+              >
+                Group
+              </button>
+              {groupsOpen && (
+                <ul className="absolute right-0 z-30 mt-1 w-64 overflow-hidden rounded-md border border-zinc-200 bg-white shadow-lg">
+                  {groups.length === 0 ? (
+                    <li className="px-3 py-2 text-sm text-zinc-500">No saved groups</li>
+                  ) : (
+                    groups.map((group) => (
+                      <li key={group.id}>
+                        <button
+                          type="button"
+                          className="flex w-full items-center justify-between gap-3 px-3 py-2 text-left text-sm hover:bg-zinc-50"
+                          onClick={() => {
+                            onApplyGroup(group);
+                            setGroupsOpen(false);
+                          }}
+                        >
+                          <span className="min-w-0">
+                            <span className="block truncate font-medium text-zinc-900">
+                              {group.name}
+                            </span>
+                            <span className="block truncate text-xs text-zinc-500">
+                              {group.items.length} preset {group.items.length === 1 ? "price" : "prices"}
+                            </span>
+                          </span>
+                          <span className="shrink-0 font-semibold tabular-nums text-zinc-900">
+                            {money(catalogGroupTotal(group))}
+                          </span>
+                        </button>
+                      </li>
+                    ))
+                  )}
+                </ul>
+              )}
+            </div>
+          )}
+          <CatalogLineItemPicker
+            items={catalogItems}
+            loading={catalogLoading}
+            label={pickerLabel}
+            onSelect={onAddFromCatalog}
+          />
+          <button type="button" onClick={onAdd} className="btn-add">
+            {addLabel}
+          </button>
+        </div>
+      </div>
+
+      <div className="hidden md:block">
+        <table className="line-items">
+          <thead>
+            <tr>
+              <th className="w-[22%]">Item</th>
+              <th className={isStack ? "w-[28%]" : "w-[34%]"}>Description</th>
+              <th className={isStack ? "w-[16%]" : "w-[10%]"}>
+                {isStack ? "Recurring" : "Qty"}
+              </th>
+              <th className="w-[16%]">Rate</th>
+              <th className="w-[14%] text-right">Amount</th>
+              <th className="w-[4%]" />
+            </tr>
+          </thead>
+          <tbody>
+            {items.map((item) => (
+              <tr key={item.id}>
+                <td>
+                  <div className="flex items-center gap-1.5">
+                    <CatalogLineItemPicker
+                      variant="table"
+                      items={catalogItems}
+                      loading={catalogLoading}
+                      label={pickerLabel}
+                      onSelect={(catalog) => onApplyCatalog(item.id, catalog)}
+                    />
+                    <input
+                      className="field-table min-w-0 flex-1"
+                      placeholder="Service"
+                      value={item.service}
+                      onChange={(e) =>
+                        onUpdate(item.id, "service", e.target.value)
+                      }
+                    />
+                  </div>
+                </td>
+                <td>
+                  <input
+                    className="field-table"
+                    placeholder="Description"
+                    value={item.description}
+                    onChange={(e) =>
+                      onUpdate(item.id, "description", e.target.value)
+                    }
+                  />
+                </td>
+                <td>
+                  {isStack ? (
+                    <select
+                      className="field-table"
+                      aria-label="Recurring"
+                      value={item.recurring ? "yes" : "no"}
+                      onChange={(e) =>
+                        onUpdate(item.id, "recurring", e.target.value === "yes")
+                      }
+                    >
+                      <option value="yes">Yes</option>
+                      <option value="no">No</option>
+                    </select>
+                  ) : (
+                    <input
+                      className="field-table w-16"
+                      type="number"
+                      min={0}
+                      value={item.quantity || ""}
+                      onChange={(e) =>
+                        onUpdate(item.id, "quantity", Number(e.target.value))
+                      }
+                    />
+                  )}
+                </td>
+                <td>
+                  <CurrencyInput
+                    variant="table"
+                    value={item.unitPrice}
+                    onChange={(v) => onUpdate(item.id, "unitPrice", v)}
+                  />
+                </td>
+                <td className="text-right">
+                  <span className="font-medium tabular-nums text-zinc-800">
+                    {money(item.quantity * item.unitPrice)}
+                  </span>
+                </td>
+                <td className="text-right">
+                  <button
+                    type="button"
+                    onClick={() => onRemove(item.id)}
+                    className="btn-ghost no-print"
+                  >
+                    ✕
+                  </button>
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+
+      <div className="space-y-0 overflow-hidden rounded-lg border border-zinc-200 md:hidden">
+        {items.map((item, index) => (
+          <div
+            key={item.id}
+            data-line-card=""
+            className={`space-y-3 border-b border-zinc-100 p-4 last:border-b-0 ${
+              index % 2 === 0 ? "bg-white" : "bg-zinc-50"
+            }`}
+          >
+            <Field label="Item">
+              <div className="flex items-center gap-2">
+                <CatalogLineItemPicker
+                  items={catalogItems}
+                  loading={catalogLoading}
+                  label={pickerLabel}
+                  onSelect={(catalog) => onApplyCatalog(item.id, catalog)}
+                />
+                <input
+                  className="field min-w-0 flex-1"
+                  value={item.service}
+                  onChange={(e) =>
+                    onUpdate(item.id, "service", e.target.value)
+                  }
+                />
+              </div>
+            </Field>
+            <Field label="Description">
+              <input
+                className="field"
+                value={item.description}
+                onChange={(e) =>
+                  onUpdate(item.id, "description", e.target.value)
+                }
+              />
+            </Field>
+            <div className="grid grid-cols-2 gap-3">
+              {isStack ? (
+                <Field label="Recurring">
+                  <select
+                    className="field"
+                    aria-label="Recurring"
+                    value={item.recurring ? "yes" : "no"}
+                    onChange={(e) =>
+                      onUpdate(item.id, "recurring", e.target.value === "yes")
+                    }
+                  >
+                    <option value="yes">Yes</option>
+                    <option value="no">No</option>
+                  </select>
+                </Field>
+              ) : (
+                <Field label="Qty">
+                  <input
+                    className="field"
+                    type="number"
+                    min={0}
+                    value={item.quantity || ""}
+                    onChange={(e) =>
+                      onUpdate(item.id, "quantity", Number(e.target.value))
+                    }
+                  />
+                </Field>
+              )}
+              <Field label="Rate">
+                <CurrencyInput
+                  value={item.unitPrice}
+                  onChange={(v) => onUpdate(item.id, "unitPrice", v)}
+                />
+              </Field>
+            </div>
+            <div className="flex items-center justify-between">
+              <span className="text-[13px] font-medium tabular-nums text-zinc-800">
+                {money(item.quantity * item.unitPrice)}
+              </span>
+              <button
+                type="button"
+                onClick={() => onRemove(item.id)}
+                className="btn-ghost"
+              >
+                Remove
+              </button>
+            </div>
+          </div>
+        ))}
+      </div>
     </div>
   );
 }

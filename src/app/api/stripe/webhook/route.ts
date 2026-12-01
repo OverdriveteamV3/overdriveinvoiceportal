@@ -1,12 +1,13 @@
 import { NextResponse } from "next/server";
 import Stripe from "stripe";
 import { crmClient, syncPaidDeposit } from "@/lib/crm/db";
+import { resolveStripeSecret } from "@/lib/integration-settings";
 
 export const runtime = "nodejs";
 
 export async function POST(request: Request) {
   const webhookSecret = process.env.STRIPE_WEBHOOK_SECRET?.trim();
-  const secretKey = process.env.STRIPE_SECRET_KEY?.trim();
+  const secretKey = await resolveStripeSecret();
   if (!webhookSecret || !secretKey) {
     return NextResponse.json({ error: "Stripe webhook is not configured." }, { status: 503 });
   }

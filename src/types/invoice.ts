@@ -1,5 +1,5 @@
 export type DocumentMode = "quote" | "invoice";
-export type TaxRate = 7 | 8 | 9;
+export type TaxRate = 7 | 8.75 | 9;
 
 export interface ServiceItem {
   id: string;

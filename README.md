@@ -44,3 +44,7 @@ You can check out [the Next.js GitHub repository](https://github.com/vercel/next
 The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
 
 Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+
+## Quote pipeline
+
+`NEW_QUOTE_FLOW=1` shows the signed-in quote wizard at `/quote`. Leave it unset to keep the current request form and the $108 pre-quote deposit. Drafts stay off the pipeline until submit. Sending a quote from an intake requires a stack acknowledgment. The client signs the issued quote, then pays the deposit through Stripe or a recorded Zelle, Cash App, PayPal, or Venmo ledger payment. The browser return never marks an invoice paid. Included revision rounds stay at three; an extra round is a $25 invoice and a signed change order does not reset that counter. Draft reminders and quote expiry run from `/api/cron/reminders`.

@@ -71,6 +71,44 @@ export async function createInvoicePaymentUrl(
   return session.url ?? null;
 }
 
+export function stripePublishableKey(): string | null {
+  return (
+    process.env.NEXT_PUBLIC_STRIPE_PUBLISHABLE_KEY?.trim() ||
+    process.env.STRIPE_PUBLISHABLE_KEY?.trim() ||
+    null
+  );
+}
+
+export async function createCrmEmbeddedCheckout(input: {
+  invoiceId: string;
+  documentNumber: string;
+  amountCents: number;
+  currency: string;
+  email?: string;
+}): Promise<{ clientSecret: string } | null> {
+  if (!(await resolveStripeSecret()) || input.amountCents < 50) return null;
+  const stripe = await getStripeClient();
+  const baseUrl = getPublicAppUrl();
+  const session = await stripe.checkout.sessions.create({
+    mode: "payment",
+    ui_mode: "embedded_page",
+    customer_email: input.email?.trim() || undefined,
+    line_items: [
+      {
+        price_data: {
+          currency: input.currency,
+          product_data: { name: `Deposit ${input.documentNumber}` },
+          unit_amount: input.amountCents,
+        },
+        quantity: 1,
+      },
+    ],
+    metadata: { invoiceId: input.invoiceId },
+    return_url: `${baseUrl}/portal?session_id={CHECKOUT_SESSION_ID}`,
+  });
+  return session.client_secret ? { clientSecret: session.client_secret } : null;
+}
+
 export async function createCrmCheckoutUrl(input: {
   invoiceId: string;
   documentNumber: string;

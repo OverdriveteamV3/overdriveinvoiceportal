@@ -352,6 +352,22 @@ export default function QuoteRequestForm({
           font-weight: 400;
         }
         .quote-page textarea { min-height: 110px; resize: vertical; }
+        .quote-page select {
+          appearance: none;
+          background-color: #fff;
+          background-image: var(--od-select-chevron);
+          background-repeat: no-repeat;
+          background-position: right 12px center;
+          background-size: 16px 16px;
+          padding-right: 36px;
+        }
+        .quote-page input[type="date"] {
+          background-color: #fff;
+          background-image: var(--od-calendar-icon);
+          background-repeat: no-repeat;
+          background-position: right 12px center;
+          background-size: 16px 16px;
+        }
         .quote-website {
           display: flex;
           align-items: center;

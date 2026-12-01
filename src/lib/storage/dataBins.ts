@@ -93,6 +93,31 @@ export function getBinMeta(binId: DataBinId) {
   return DATA_BINS[binId];
 }
 
+export function quoteRecordTitle(
+  data: Record<string, unknown>,
+  fallback = "Quote"
+): string {
+  const snapshot =
+    data.clientSnapshot && typeof data.clientSnapshot === "object"
+      ? (data.clientSnapshot as Record<string, unknown>)
+      : {};
+  const stateClient =
+    data.state &&
+    typeof data.state === "object" &&
+    (data.state as { client?: unknown }).client &&
+    typeof (data.state as { client?: unknown }).client === "object"
+      ? ((data.state as { client: Record<string, unknown> }).client)
+      : {};
+  const name = String(
+    data.clientName ?? snapshot.clientName ?? stateClient.clientName ?? ""
+  ).trim();
+  const company = String(
+    data.companyName ?? snapshot.companyName ?? stateClient.companyName ?? ""
+  ).trim();
+  if (name && company) return `${name} — ${company}`;
+  return name || company || fallback;
+}
+
 export function buildRecordLabel(
   binId: DataBinId,
   data: Record<string, unknown>
@@ -106,9 +131,13 @@ export function buildRecordLabel(
         "Unnamed client"
       );
     case "documents":
-    case "quotes":
       return (
         `${data.docType ?? "Document"} — ${data.documentNumber ?? "No number"}`
+      );
+    case "quotes":
+      return quoteRecordTitle(
+        data,
+        `${data.docType ?? "Quote"} — ${data.documentNumber ?? "No number"}`
       );
     case "drafts":
       return (

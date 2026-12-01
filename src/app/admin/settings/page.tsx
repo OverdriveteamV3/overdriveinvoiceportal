@@ -8,7 +8,6 @@ import {
   hasSmtpConfig,
 } from "@/lib/invoice-email-server";
 import { hasStripeConfig } from "@/lib/stripe-checkout";
-import { hasTwilioConfig } from "@/lib/invoice-sms-server";
 import { getSecurityOverview } from "@/lib/site-security";
 import {
   getBinSummaries,
@@ -46,10 +45,8 @@ export default async function AdminSettingsPage() {
       stripeConfigured={hasStripeConfig()}
       emailConfigured={hasEmailConfig()}
       emailProvider={
-        hasResendConfig() ? "Resend" : hasSmtpConfig() ? "SMTP" : null
+        hasResendConfig() ? "Resend" : hasSmtpConfig() ? "SMTP"         : null
       }
-      smsConfigured={hasTwilioConfig()}
-      twilioFromNumber={process.env.TWILIO_PHONE_NUMBER?.trim() || null}
       isMasterAdmin={profile.role === "master"}
       initialAdminProfiles={adminProfiles}
       initialAccountSettings={accountSettings}

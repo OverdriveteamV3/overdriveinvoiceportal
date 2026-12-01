@@ -1,7 +1,7 @@
 export type DocType = "Quote" | "Invoice";
 
 /** Tax rate stored as a whole-number percent: 0, 7, 8, or 9 */
-export type TaxRatePercent = 0 | 7 | 8 | 9;
+export type TaxRatePercent = 0 | 7 | 8.75 | 9;
 
 export type ServiceItem = {
   id: number;
@@ -9,6 +9,7 @@ export type ServiceItem = {
   description: string;
   quantity: number;
   unitPrice: number;
+  recurring?: boolean;
 };
 
 export type ClientInfo = {
@@ -28,11 +29,21 @@ export type ClientInfo = {
   dueDate: string;
 };
 
+export type SystemLine = {
+  id: number;
+  title: string;
+  description: string;
+  hours: number;
+  rate: number;
+};
+
 export type DraftState = {
   docType: DocType;
   taxRate: number;
   client: ClientInfo;
   services: ServiceItem[];
+  stack?: ServiceItem[];
+  systems?: SystemLine[];
   laborTitle: string;
   laborHours: number;
   laborRate: number;
@@ -54,12 +65,14 @@ const LEGACY_DRAFT_KEY = "overdrive-invoice-draft";
 export function normalizeTaxRate(taxRate: number): TaxRatePercent {
   if (!taxRate) return 0;
   if (taxRate > 0 && taxRate < 1) {
-    const pct = Math.round(taxRate * 100);
-    if (pct === 7 || pct === 8 || pct === 9) return pct;
-    return 8;
+    const pct = Math.round(taxRate * 10000) / 100;
+    if (pct === 7 || pct === 9) return pct;
+    if (pct === 8 || pct === 8.75) return 8.75;
+    return 8.75;
   }
-  if (taxRate === 7 || taxRate === 8 || taxRate === 9) return taxRate;
-  return 8;
+  if (taxRate === 7 || taxRate === 9) return taxRate;
+  if (taxRate === 8 || taxRate === 8.75) return 8.75;
+  return 8.75;
 }
 
 export function getTodayDate(): string {
@@ -77,10 +90,71 @@ export function generateDocumentNumber(docType: DocType): string {
   return `${prefix}-${Date.now().toString().slice(-6)}`;
 }
 
+export function emptyServiceItem(id = 1): ServiceItem {
+  return {
+    id,
+    service: "",
+    description: "",
+    quantity: 1,
+    unitPrice: 0,
+  };
+}
+
+export function stackLines(state: DraftState): ServiceItem[] {
+  return state.stack?.length ? state.stack : [emptyServiceItem()];
+}
+
+export function emptySystemLine(id = 1): SystemLine {
+  return { id, title: "", description: "", hours: 0, rate: 0 };
+}
+
+export function systemLines(state: DraftState): SystemLine[] {
+  if (state.systems?.length) return state.systems;
+  if (state.laborTitle.trim() || state.laborHours > 0 || state.laborRate > 0) {
+    return [
+      {
+        id: 1,
+        title: state.laborTitle,
+        description: "",
+        hours: state.laborHours,
+        rate: state.laborRate,
+      },
+    ];
+  }
+  return [emptySystemLine()];
+}
+
+export function laborSummary(lines: SystemLine[]) {
+  const hours = lines.reduce((sum, line) => sum + (Number(line.hours) || 0), 0);
+  const laborTotal = lines.reduce(
+    (sum, line) => sum + (Number(line.hours) || 0) * (Number(line.rate) || 0),
+    0
+  );
+  const title = lines
+    .map((line) => line.title.trim() || line.description.trim())
+    .filter(Boolean)
+    .join(", ");
+  const rate = hours > 0 ? laborTotal / hours : 0;
+  return { laborTitle: title, laborHours: hours, laborRate: rate, laborTotal };
+}
+
+function linesAreBlank(items: ServiceItem[]): boolean {
+  return (
+    items.length <= 1 &&
+    items.every(
+      (item) =>
+        !item.service.trim() &&
+        !item.description.trim() &&
+        item.quantity === 1 &&
+        item.unitPrice === 0
+    )
+  );
+}
+
 export function createDefaultState(docType: DocType = "Quote"): DraftState {
   return {
     docType,
-    taxRate: 8,
+    taxRate: 8.75,
     client: {
       clientName: "",
       companyName: "",
@@ -97,15 +171,9 @@ export function createDefaultState(docType: DocType = "Quote"): DraftState {
       issueDate: getTodayDate(),
       dueDate: getDefaultDueDate(),
     },
-    services: [
-      {
-        id: 1,
-        service: "",
-        description: "",
-        quantity: 1,
-        unitPrice: 0,
-      },
-    ],
+    services: [emptyServiceItem()],
+    stack: [emptyServiceItem(2)],
+    systems: [emptySystemLine(3)],
     laborTitle: "",
     laborHours: 0,
     laborRate: 0,
@@ -142,6 +210,9 @@ export function createDemoDraftState(docType: DocType = "Quote"): DraftState {
       unitPrice: 200,
     },
   ];
+  state.systems = [
+    { id: 3, title: "On-site support", description: "", hours: 6, rate: 85 },
+  ];
   state.laborTitle = "On-site support";
   state.laborHours = 6;
   state.laborRate = 85;
@@ -167,19 +238,17 @@ export function isBlankDraftState(state: DraftState): boolean {
     !client.zipCode.trim() &&
     !client.projectName.trim();
 
-  const servicesEmpty =
-    services.length <= 1 &&
-    services.every(
-      (item) =>
-        !item.service.trim() &&
-        !item.description.trim() &&
-        item.quantity === 1 &&
-        item.unitPrice === 0
-    );
+  const servicesEmpty = linesAreBlank(services);
+  const stackEmpty = linesAreBlank(stackLines(state));
+  const systemsEmpty = systemLines(state).every(
+    (line) => !line.title.trim() && !line.description.trim() && line.hours === 0 && line.rate === 0
+  );
 
   return (
     clientEmpty &&
     servicesEmpty &&
+    stackEmpty &&
+    systemsEmpty &&
     !laborTitle.trim() &&
     laborHours === 0 &&
     laborRate === 0 &&
@@ -198,8 +267,18 @@ export function calculateDraftTotals(state: DraftState) {
     (sum, item) => sum + item.quantity * item.unitPrice,
     0
   );
-  const laborTotal = state.laborHours * state.laborRate;
-  const subtotal = serviceSubtotal + laborTotal;
+  const stack = stackLines(state);
+  const stackSubtotal = stack.reduce(
+    (sum, item) => sum + item.quantity * item.unitPrice,
+    0
+  );
+  const recurringTotal = stack.reduce(
+    (sum, item) =>
+      item.recurring ? sum + item.quantity * item.unitPrice : sum,
+    0
+  );
+  const laborTotal = laborSummary(systemLines(state)).laborTotal;
+  const subtotal = serviceSubtotal + stackSubtotal + laborTotal;
   const taxPercent = normalizeTaxRate(state.taxRate);
   const taxAmount = subtotal * (taxPercent / 100);
   const grandTotal = subtotal + taxAmount;
@@ -209,6 +288,8 @@ export function calculateDraftTotals(state: DraftState) {
 
   return {
     serviceSubtotal,
+    stackSubtotal,
+    recurringTotal,
     laborTotal,
     subtotal,
     taxAmount,
@@ -217,6 +298,14 @@ export function calculateDraftTotals(state: DraftState) {
     amountPaid,
     balanceDue,
   };
+}
+
+export function stackHasRecurring(state: DraftState): boolean {
+  return stackLines(state).some(
+    (item) =>
+      item.recurring === true &&
+      (item.service.trim() !== "" || item.unitPrice !== 0)
+  );
 }
 
 export function formatMoney(amount: number): string {
@@ -262,6 +351,7 @@ function normalizeDraftState(state: DraftState): DraftState {
   return {
     ...state,
     client: normalizeClientInfo(state.client),
+    stack: stackLines(state),
   };
 }
 

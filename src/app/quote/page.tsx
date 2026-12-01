@@ -1,8 +1,11 @@
 import type { Metadata } from "next";
+import { redirect } from "next/navigation";
 import { publicMaintenancePage } from "@/components/home/public-maintenance";
 import QuoteRequestForm from "@/components/home/QuoteRequestForm";
 import { getPortalAccount } from "@/lib/crm/portal-account";
 import { getLocale } from "@/lib/get-locale";
+import { newQuoteFlowEnabled } from "@/lib/quote-flow";
+import { loadDraft } from "@/lib/quote/store";
 
 export async function generateMetadata(): Promise<Metadata> {
   const locale = await getLocale();
@@ -32,6 +35,12 @@ export default async function QuotePage({
   const down = await publicMaintenancePage();
   if (down) return down;
   const [account, locale, params] = await Promise.all([getPortalAccount(), getLocale(), searchParams]);
+  if (newQuoteFlowEnabled()) {
+    if (!account) redirect("/sign-in?next=/quote");
+    const draft = await loadDraft(account.id, account.email, account.name);
+    const { default: QuoteWizard } = await import("@/components/home/QuoteWizard");
+    return <QuoteWizard locale={locale} email={account.email} initial={draft.intake} initialStep={draft.step} />;
+  }
   const service = QUOTE_SERVICES.has(params.service ?? "") ? params.service : undefined;
   const plan = params.plan?.trim().slice(0, 140) || undefined;
   const step = Number(params.step);

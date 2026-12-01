@@ -1,6 +1,24 @@
-import type { DraftState, SavedDraft } from "@/lib/drafts";
-import { saveDraftToLibrary } from "@/lib/drafts";
+import type { DraftState, SavedDraft, SystemLine } from "@/lib/drafts";
+import { saveDraftToLibrary, systemLines } from "@/lib/drafts";
 import type { DataBinId, StoredRecord } from "./dataBins";
+
+function parseStoredSystems(value: unknown): SystemLine[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const lines = value.flatMap((entry) => {
+    if (!entry || typeof entry !== "object") return [];
+    const row = entry as Partial<SystemLine>;
+    return [
+      {
+        id: Number(row.id) || 1,
+        title: String(row.title ?? ""),
+        description: String(row.description ?? ""),
+        hours: Number(row.hours) || 0,
+        rate: Number(row.rate) || 0,
+      },
+    ];
+  });
+  return lines.length > 0 ? lines : undefined;
+}
 
 const OPEN_SUBMISSION_KEY = "overdrive-open-submission";
 const ADMIN_RETURN_KEY = "overdrive-admin-return";
@@ -108,7 +126,10 @@ export function draftStateToSyncRecords(
     source,
   });
 
-  if (state.laborTitle || state.laborHours || state.laborRate) {
+  const savedSystems = systemLines(state).filter(
+    (line) => line.title.trim() || line.description.trim() || line.hours > 0 || line.rate > 0
+  );
+  if (savedSystems.length > 0) {
     records.push({
       id: `labor-${docId}`,
       binId: "labor",
@@ -116,6 +137,7 @@ export function draftStateToSyncRecords(
         title: state.laborTitle,
         hours: state.laborHours,
         rate: state.laborRate,
+        systems: savedSystems,
         documentId: docId,
       },
       source,
@@ -138,6 +160,13 @@ export function savedDraftsToSyncRecords(drafts: SavedDraft[]) {
   return drafts.flatMap((draft) =>
     draftOnlySyncRecords(draft.state, draft.id)
   );
+}
+
+export const STORAGE_CHANGED_EVENT = "overdrive-storage-changed";
+
+export function notifyStorageChanged() {
+  if (typeof window === "undefined") return;
+  window.dispatchEvent(new CustomEvent(STORAGE_CHANGED_EVENT));
 }
 
 export async function syncToInternalDatabase(
@@ -327,6 +356,13 @@ export function reconstructDraftStateFromBundle(
     services: services.length
       ? services
       : [{ id: 1, service: "", description: "", quantity: 1, unitPrice: 0 }],
+    stack:
+      Array.isArray((docData.state as DraftState | undefined)?.stack) &&
+      ((docData.state as DraftState).stack?.length ?? 0) > 0
+        ? (docData.state as DraftState).stack
+        : [{ id: 2, service: "", description: "", quantity: 1, unitPrice: 0 }],
+    systems: parseStoredSystems(laborRecord?.data.systems) ??
+      parseStoredSystems((docData.state as DraftState | undefined)?.systems),
     laborTitle: String(laborRecord?.data.title ?? laborRecord?.data.laborTitle ?? ""),
     laborHours: Number(laborRecord?.data.hours ?? laborRecord?.data.laborHours ?? 0),
     laborRate: Number(laborRecord?.data.rate ?? laborRecord?.data.laborRate ?? 0),

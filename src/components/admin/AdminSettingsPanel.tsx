@@ -36,8 +36,6 @@ type AdminSettingsPanelProps = {
   stripeConfigured: boolean;
   emailConfigured: boolean;
   emailProvider: string | null;
-  smsConfigured: boolean;
-  twilioFromNumber: string | null;
   isMasterAdmin?: boolean;
   initialAdminProfiles?: AdminProfileListItem[];
   initialAccountSettings: AdminAccountSettings;
@@ -233,8 +231,6 @@ export default function AdminSettingsPanel({
   stripeConfigured,
   emailConfigured,
   emailProvider,
-  smsConfigured,
-  twilioFromNumber,
   isMasterAdmin = false,
   initialAdminProfiles = [],
   initialAccountSettings,
@@ -537,12 +533,6 @@ export default function AdminSettingsPanel({
         pass: "",
         secure: view?.email.secure === false ? "false" : "true",
       });
-    } else if (service === "sms") {
-      setConfigDraft({
-        accountSid: view?.sms.accountSid ?? "",
-        fromNumber: view?.sms.fromNumber ?? "",
-        authToken: "",
-      });
     } else if (service === "stripe") {
       setConfigDraft({ secretKey: "" });
     } else {
@@ -763,7 +753,7 @@ export default function AdminSettingsPanel({
                     </p>
                   ) : (
                     <p className="mt-1 text-sm text-zinc-500">
-                      Cloud storage, email, SMS, Stripe, and data transfer.
+                      Cloud storage, email, Stripe, and data transfer.
                     </p>
                   )}
                 </span>
@@ -781,31 +771,27 @@ export default function AdminSettingsPanel({
                           ? [
                               integrationView.storage.connected,
                               integrationView.email.connected,
-                              integrationView.sms.connected,
                               integrationView.stripe.connected,
                             ]
                           : [
                               isCloudStorageBackend(backend),
                               emailConfigured,
-                              smsConfigured,
                               stripeConfigured,
                             ]
                         ).filter(Boolean).length}{" "}
-                        of 4 live
+                        of 3 live
                       </p>
                     </div>
-                    <div className="mt-2 grid grid-cols-4 gap-1">
+                    <div className="mt-2 grid grid-cols-3 gap-1">
                       {(integrationView
                         ? [
                             integrationView.storage.connected,
                             integrationView.email.connected,
-                            integrationView.sms.connected,
                             integrationView.stripe.connected,
                           ]
                         : [
                             isCloudStorageBackend(backend),
                             emailConfigured,
-                            smsConfigured,
                             stripeConfigured,
                           ]
                       ).map((live, index) => (
@@ -881,42 +867,6 @@ export default function AdminSettingsPanel({
                             "SMTP_SECURE=true",
                             "SMTP_USER=admin@overdriveio.com",
                             "SMTP_PASS=your email password",
-                          ]}
-                        />
-                      ) : null}
-                    </IntegrationTile>
-                    <IntegrationTile
-                      icon="notes"
-                      title="SMS"
-                      detail="Text quotes and invoices via Twilio"
-                      connected={integrationView ? integrationView.sms.connected : smsConfigured}
-                      configOpen={configService === "sms"}
-                      onConfigure={() => openIntegrationConfig("sms")}
-                      facts={[
-                        ["Provider", (integrationView ? integrationView.sms.connected : smsConfigured) ? "Twilio" : "Not set up"],
-                        ...((integrationView?.sms.fromNumber || twilioFromNumber)
-                          ? ([["From", integrationView?.sms.fromNumber || twilioFromNumber || ""]] as Array<[string, string]>)
-                          : []),
-                      ]}
-                    >
-                      {configService === "sms" ? (
-                        <ConfigPanel
-                          busy={configBusy}
-                          error={configError}
-                          onSave={() => void submitIntegration("save")}
-                          onRemove={() => void submitIntegration("remove")}
-                        >
-                          <ConfigField label="Account SID" value={configDraft.accountSid ?? ""} onChange={(value) => setConfigDraft((current) => ({ ...current, accountSid: value }))} />
-                          <ConfigField label="Auth token" secret placeholder={integrationView?.sms.hasToken ? "Saved — leave blank to keep" : "Auth token"} value={configDraft.authToken ?? ""} onChange={(value) => setConfigDraft((current) => ({ ...current, authToken: value }))} />
-                          <ConfigField label="From number" value={configDraft.fromNumber ?? ""} onChange={(value) => setConfigDraft((current) => ({ ...current, fromNumber: value }))} />
-                        </ConfigPanel>
-                      ) : !(integrationView ? integrationView.sms.connected : smsConfigured) ? (
-                        <SetupLines
-                          title="Twilio environment variables"
-                          lines={[
-                            "TWILIO_ACCOUNT_SID=ACxxxxxxxx",
-                            "TWILIO_AUTH_TOKEN=your auth token",
-                            "TWILIO_PHONE_NUMBER=+15551234567",
                           ]}
                         />
                       ) : null}

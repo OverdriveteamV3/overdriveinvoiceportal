@@ -214,10 +214,44 @@ export default function AdminIcon({
           <path d="M4 6h16M4 12h16M4 18h16" />
         </Svg>
       );
+    case "plus":
+      return (
+        <Svg className={cn} size={size}>
+          <path d="M12 5v14M5 12h14" />
+        </Svg>
+      );
+    case "grip":
+      return (
+        <Svg className={cn} size={size}>
+          <circle cx="9" cy="6" r="1.2" fill="currentColor" stroke="none" />
+          <circle cx="15" cy="6" r="1.2" fill="currentColor" stroke="none" />
+          <circle cx="9" cy="12" r="1.2" fill="currentColor" stroke="none" />
+          <circle cx="15" cy="12" r="1.2" fill="currentColor" stroke="none" />
+          <circle cx="9" cy="18" r="1.2" fill="currentColor" stroke="none" />
+          <circle cx="15" cy="18" r="1.2" fill="currentColor" stroke="none" />
+        </Svg>
+      );
     case "shield":
       return (
         <Svg className={cn} size={size}>
           <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
+        </Svg>
+      );
+    case "x-circle":
+      return (
+        <Svg className={cn} size={size}>
+          <circle cx="12" cy="12" r="10" />
+          <path d="m15 9-6 6M9 9l6 6" />
+        </Svg>
+      );
+    case "negotiate":
+      return (
+        <Svg className={cn} size={size}>
+          <path d="m11 17 2 2a1 1 0 1 0 3-3" />
+          <path d="m14 14 2.5 2.5a1 1 0 1 0 3-3l-3.88-3.88a3 3 0 0 0-4.24 0l-.88.88a1 1 0 1 1-3-3l2.81-2.81a5.79 5.79 0 0 1 7.06-.87l.47.28a2 2 0 0 0 1.42.25L21 4" />
+          <path d="m21 3 1 11h-2" />
+          <path d="M3 3 2 14l6.5 6.5a1 1 0 1 0 3-3" />
+          <path d="M3 4h8" />
         </Svg>
       );
     default:

@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import LanguageToggle from "@/components/home/LanguageToggle";
 import AccountMenu from "@/components/portal/AccountMenu";
 import { homeCopy, type HomeCopy } from "@/lib/home-copy";
@@ -11,8 +11,6 @@ const BRAND = {
   logo: "/overdrive-logo.webp",
   badge: "/overdrive-badge.webp",
 };
-
-const CLIENT_PORTAL_URL = "/portal";
 
 type IconName = "website" | "dashboard" | "software" | "design";
 
@@ -300,7 +298,17 @@ function DeviceCarousel({ copy }: { copy: HomeCopy }) {
   );
 }
 
-function FooterSocial() {
+const DEFAULT_FOOTER_SOCIALS = {
+  instagram: "https://www.instagram.com/overdriveio/",
+  tiktok: "https://www.tiktok.com/@overdriveio",
+  youtube: "https://www.youtube.com/@overdriveio",
+};
+
+function FooterSocial({
+  links = DEFAULT_FOOTER_SOCIALS,
+}: {
+  links?: { instagram: string; tiktok: string; youtube: string };
+}) {
   const instagram =
     "M12 0C8.74 0 8.333.015 7.053.072 5.775.132 4.905.333 4.14.63c-.789.306-1.459.717-2.126 1.384S.935 3.35.63 4.14C.333 4.905.131 5.775.072 7.053.012 8.333 0 8.74 0 12s.015 3.667.072 4.947c.06 1.277.261 2.148.558 2.913.306.788.717 1.459 1.384 2.126.667.666 1.336 1.079 2.126 1.384.766.296 1.636.499 2.913.558C8.333 23.988 8.74 24 12 24s3.667-.015 4.947-.072c1.277-.06 2.148-.262 2.913-.558.788-.306 1.459-.718 2.126-1.384.666-.667 1.079-1.335 1.384-2.126.296-.765.499-1.636.558-2.913.06-1.28.072-1.687.072-4.947s-.015-3.667-.072-4.947c-.06-1.277-.262-2.149-.558-2.913-.306-.789-.718-1.459-1.384-2.126C21.319 1.347 20.651.935 19.86.63c-.765-.297-1.636-.499-2.913-.558C15.667.012 15.26 0 12 0zm0 2.16c3.203 0 3.585.016 4.85.071 1.17.055 1.805.249 2.227.415.562.217.96.477 1.382.896.419.42.679.819.896 1.381.164.422.36 1.057.413 2.227.057 1.266.07 1.646.07 4.85s-.015 3.585-.074 4.85c-.061 1.17-.256 1.805-.421 2.227-.224.562-.479.96-.899 1.382-.419.419-.824.679-1.38.896-.42.164-1.065.36-2.235.413-1.274.057-1.649.07-4.859.07-3.211 0-3.586-.015-4.859-.074-1.171-.061-1.816-.256-2.236-.421-.569-.224-.96-.479-1.379-.899-.421-.419-.69-.824-.9-1.38-.165-.42-.359-1.065-.42-2.235-.045-1.26-.061-1.649-.061-4.844 0-3.196.016-3.586.061-4.861.061-1.17.255-1.814.42-2.234.21-.57.479-.96.9-1.381.419-.419.81-.689 1.379-.898.42-.166 1.051-.361 2.221-.421 1.275-.045 1.65-.06 4.859-.06l.045.03zm0 3.678c-3.405 0-6.162 2.76-6.162 6.162 0 3.405 2.76 6.162 6.162 6.162 3.405 0 6.162-2.76 6.162-6.162 0-3.405-2.76-6.162-6.162-6.162zM12 16c-2.21 0-4-1.79-4-4s1.79-4 4-4 4 1.79 4 4-1.79 4-4 4zm7.846-10.405c0 .795-.646 1.44-1.44 1.44-.795 0-1.44-.646-1.44-1.44 0-.794.646-1.439 1.44-1.439.793 0 1.44.645 1.44 1.439z";
   const tiktok =
@@ -309,7 +317,7 @@ function FooterSocial() {
   return (
     <div className="od-social">
       <a
-        href="https://www.instagram.com/overdriveio/"
+        href={links.instagram}
         aria-label="Instagram"
         target="_blank"
         rel="noreferrer"
@@ -328,7 +336,7 @@ function FooterSocial() {
         </svg>
       </a>
       <a
-        href="https://www.tiktok.com/@overdriveio"
+        href={links.tiktok}
         aria-label="TikTok"
         target="_blank"
         rel="noreferrer"
@@ -340,7 +348,7 @@ function FooterSocial() {
         </svg>
       </a>
       <a
-        href="https://www.youtube.com/@overdriveio"
+        href={links.youtube}
         aria-label="YouTube"
         target="_blank"
         rel="noreferrer"
@@ -360,76 +368,16 @@ function FooterSocial() {
 export default function OverDriveHome({
   locale = "en",
   account = null,
+  socials = DEFAULT_FOOTER_SOCIALS,
 }: {
   locale?: Locale;
   account?: { name: string; email: string; avatarUrl: string | null } | null;
+  socials?: { instagram: string; tiktok: string; youtube: string };
 }) {
   const copy = homeCopy(locale);
   const services = copy.services;
   const steps = copy.steps;
-  const quoteDialog = useRef<HTMLDialogElement>(null);
-  const infoDialog = useRef<HTMLDialogElement>(null);
-
   const [menuOpen, setMenuOpen] = useState(false);
-  const [info, setInfo] = useState({ title: "", description: "" });
-  const [formStatus, setFormStatus] = useState("");
-
-  function openQuote() {
-    setFormStatus("");
-    setMenuOpen(false);
-
-    if (infoDialog.current?.open) {
-      infoDialog.current.close();
-    }
-
-    if (!quoteDialog.current?.open) {
-      quoteDialog.current?.showModal();
-    }
-  }
-
-  function openInfo(title: string, description: string) {
-    setInfo({ title, description });
-    setMenuOpen(false);
-
-    if (!infoDialog.current?.open) {
-      infoDialog.current?.showModal();
-    }
-  }
-
-  function openClientPortal() {
-    if (CLIENT_PORTAL_URL) {
-      window.location.assign(CLIENT_PORTAL_URL);
-      return;
-    }
-
-    openInfo(copy.portalInfoTitle, copy.portalInfoBody);
-  }
-
-  function submitQuote(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-
-    const form = new FormData(event.currentTarget);
-
-    const body = [
-      `${copy.yourName}: ${form.get("name")}`,
-      `${copy.email}: ${form.get("email")}`,
-      `${copy.company}: ${form.get("company") || copy.notProvided}`,
-      `${copy.service}: ${form.get("service")}`,
-      `${copy.budget}: ${form.get("budget")}`,
-      "",
-      `${copy.projectDetails}:`,
-      form.get("details"),
-    ].join("\n");
-
-    const subject = `${copy.mailSubject} — ${form.get("name")}`;
-
-    window.location.href =
-      `mailto:admin@overdriveio.com` +
-      `?subject=${encodeURIComponent(subject)}` +
-      `&body=${encodeURIComponent(body)}`;
-
-    setFormStatus(copy.mailStatus);
-  }
 
   const navItems = copy.nav;
 
@@ -620,9 +568,9 @@ export default function OverDriveHome({
                   {copy.startProject}
                 </Link>
 
-                <button className="od-link-button" onClick={openClientPortal}>
+                <Link href="/faq" className="od-link-button">
                   {copy.learnMore}
-                </button>
+                </Link>
               </div>
             </div>
 
@@ -675,9 +623,9 @@ export default function OverDriveHome({
                 {copy.ctaTitle[1]}
               </h2>
               <p>{copy.ctaLead}</p>
-              <button className="od-button od-yellow-button" onClick={openQuote}>
+              <Link href="/sign-in?next=/quote" className="od-button od-yellow-button">
                 {copy.startYourProject}
-              </button>
+              </Link>
             </div>
 
             <div className="od-final-facts">
@@ -722,10 +670,11 @@ export default function OverDriveHome({
 
             <nav aria-label={copy.footerPolicies}>
               <p className="od-footer-label">{copy.footerPolicies}</p>
+              <Link href="/faq">{copy.faq}</Link>
               <Link href="/privacy">{copy.privacy}</Link>
               <Link href="/terms">{copy.terms}</Link>
               <Link href="/onboarding">{copy.onboarding}</Link>
-              <FooterSocial />
+              <FooterSocial links={socials} />
             </nav>
           </div>
 
@@ -734,93 +683,6 @@ export default function OverDriveHome({
           </div>
         </footer>
       </div>
-
-      <dialog ref={quoteDialog} className="od-dialog">
-        <button
-          className="od-dialog-close"
-          aria-label={copy.closeQuote}
-          onClick={() => quoteDialog.current?.close()}
-        >
-          ×
-        </button>
-
-        <div className="od-eyebrow">{copy.quoteEyebrow}</div>
-        <h2>{copy.quoteTitle}</h2>
-        <p className="od-dialog-intro">{copy.quoteIntro}</p>
-
-        <form onSubmit={submitQuote}>
-          <div className="od-form-grid">
-            <label>
-              {copy.yourName}
-              <input name="name" autoComplete="name" required maxLength={100} />
-            </label>
-
-            <label>
-              {copy.email}
-              <input name="email" type="email" autoComplete="email" required maxLength={200} />
-            </label>
-          </div>
-
-          <label>
-            {copy.company}
-            <input name="company" autoComplete="organization" maxLength={160} />
-          </label>
-
-          <div className="od-form-grid">
-            <label>
-              {copy.service}
-              <select name="service">
-                {services.map((service) => (
-                  <option key={service.title}>{service.title}</option>
-                ))}
-              </select>
-            </label>
-
-            <label>
-              {copy.budget}
-              <select name="budget">
-                {copy.budgets.map((budget) => (
-                  <option key={budget}>{budget}</option>
-                ))}
-              </select>
-            </label>
-          </div>
-
-          <label>
-            {copy.projectDetails}
-            <textarea name="details" required maxLength={4000} />
-          </label>
-
-          <p className="od-form-notice">
-            {copy.formNotice}
-          </p>
-
-          <button className="od-button" type="submit">
-            {copy.prepareEmail}
-          </button>
-
-          <p className="od-form-status" role="status">
-            {formStatus}
-          </p>
-        </form>
-      </dialog>
-
-      <dialog ref={infoDialog} className="od-dialog">
-        <button
-          className="od-dialog-close"
-          aria-label={copy.closeInfo}
-          onClick={() => infoDialog.current?.close()}
-        >
-          ×
-        </button>
-
-        <h2>{info.title}</h2>
-        <p className="od-dialog-intro">{info.description}</p>
-
-        <button className="od-button" onClick={openQuote}>
-          {copy.discuss}
-        </button>
-      </dialog>
 
       <style>{`
         .od-site {
@@ -2602,7 +2464,7 @@ export default function OverDriveHome({
 
         .od-footer {
           margin: 0 -44px;
-          padding: 0 44px 32px;
+          padding: 0 44px;
           background: #0c0f12;
           color: #f4f7f8;
           font-size: 14px;
@@ -2690,8 +2552,9 @@ export default function OverDriveHome({
           display: flex;
           justify-content: space-between;
           gap: 16px;
-          margin-top: 28px;
-          padding-top: 18px;
+          margin-top: 20px;
+          padding-top: 14px;
+          padding-bottom: 14px;
           border-top: 1px solid rgba(255, 255, 255, 0.12);
           color: #a8b3bd;
           font-size: 12px;
@@ -2801,7 +2664,7 @@ export default function OverDriveHome({
 
           .od-footer {
             margin: 0 -30px;
-            padding: 0 30px 32px;
+            padding: 0 30px;
           }
 
           .od-footer-top {
@@ -3088,7 +2951,7 @@ export default function OverDriveHome({
 
           .od-footer {
             margin: 0 -22px;
-            padding: 0 22px 28px;
+            padding: 0 22px;
           }
 
           .od-footer-top {

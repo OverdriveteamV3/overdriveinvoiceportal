@@ -7,7 +7,8 @@ const servicesEn = [
     plans: [
       {
         name: "Essentials",
-        price: "$199",
+        price: "$249",
+        quoteLabel: false,
         items: [
           ["Landing pages", "Promote a service, product, event, or special offer."],
           ["Appointment booking", "Customers pick an open time and request a visit."],
@@ -16,7 +17,8 @@ const servicesEn = [
       },
       {
         name: "Business site",
-        price: "$299",
+        price: "$349",
+        quoteLabel: true,
         items: [
           ["Company website", "Services, portfolio, and contact details in one place."],
           ["Appointment booking", "Customers pick an open time and request a visit."],
@@ -31,7 +33,8 @@ const servicesEn = [
     plans: [
       {
         name: "Dashboard",
-        price: "$299",
+        price: "$399",
+        quoteLabel: false,
         items: [
           ["Business dashboard", "Metrics, activity, and performance in one place."],
           ["Lead management", "Collect, organize, and track prospective customers."],
@@ -41,6 +44,7 @@ const servicesEn = [
       {
         name: "Dashboard + CRM",
         price: "$799",
+        quoteLabel: true,
         items: [
           ["Everything in Dashboard", "Metrics, leads, and the sales pipeline."],
           ["Job tracking", "Assignments, deadlines, status, and completion."],
@@ -57,6 +61,7 @@ const servicesEn = [
       {
         name: "Starter build",
         price: "$499",
+        quoteLabel: false,
         items: [
           ["Web application", "A browser tool for customers and employees."],
           ["MVP", "A first version with the essential features."],
@@ -66,6 +71,7 @@ const servicesEn = [
       {
         name: "Full system",
         price: "$1,499",
+        quoteLabel: true,
         items: [
           ["Operations", "Inventory, invoices, and payment status."],
           ["Customers", "Booking, memberships, and account access."],
@@ -85,7 +91,8 @@ const servicesEs = [
     plans: [
       {
         name: "Esencial",
-        price: "$199",
+        price: "$249",
+        quoteLabel: false,
         items: [
           ["Páginas de aterrizaje", "Promociona un servicio, producto, evento u oferta."],
           ["Reservas", "El cliente elige un horario y solicita una visita."],
@@ -94,7 +101,8 @@ const servicesEs = [
       },
       {
         name: "Sitio de negocio",
-        price: "$299",
+        price: "$349",
+        quoteLabel: true,
         items: [
           ["Sitio de la empresa", "Servicios, portafolio y contacto en un solo lugar."],
           ["Reservas", "El cliente elige un horario y solicita una visita."],
@@ -109,7 +117,8 @@ const servicesEs = [
     plans: [
       {
         name: "Panel",
-        price: "$299",
+        price: "$399",
+        quoteLabel: false,
         items: [
           ["Panel del negocio", "Métricas, actividad y rendimiento en un solo lugar."],
           ["Gestión de leads", "Reúne, organiza y da seguimiento a posibles clientes."],
@@ -119,6 +128,7 @@ const servicesEs = [
       {
         name: "Panel + CRM",
         price: "$799",
+        quoteLabel: true,
         items: [
           ["Todo lo del panel", "Métricas, leads y el embudo de ventas."],
           ["Seguimiento de trabajos", "Asignaciones, fechas, estado y cierre."],
@@ -135,6 +145,7 @@ const servicesEs = [
       {
         name: "Versión inicial",
         price: "$499",
+        quoteLabel: false,
         items: [
           ["Aplicación web", "Una herramienta en el navegador para clientes y el equipo."],
           ["MVP", "Una primera versión con las funciones esenciales."],
@@ -144,6 +155,7 @@ const servicesEs = [
       {
         name: "Sistema completo",
         price: "$1,499",
+        quoteLabel: true,
         items: [
           ["Operaciones", "Inventario, facturas y estado de pagos."],
           ["Clientes", "Reservas, membresías y acceso a la cuenta."],
@@ -164,6 +176,7 @@ export function pricingContent(locale: Locale) {
       ? "Precios iniciales de sitios web, paneles, apps y diseño de marca."
       : "Starting prices for websites, dashboards, apps, and brand design.",
     homeAria: es ? "Inicio de Over Drive" : "Over Drive home",
+    back: es ? "Volver" : "Back",
     tagline: "design · build · support",
     kicker: es ? "Sitios · Software · Servicios creativos" : "Websites · Software · Creative services",
     hero: es ? ["TU NEGOCIO.", "EN OVER DRIVE."] : ["YOUR BUSINESS.", "IN OVER DRIVE."],

@@ -375,6 +375,7 @@ export type PortalAlert = {
   title: string;
   body: string;
   projectId?: string;
+  createdAt?: string;
 };
 
 export function buildPortalAlerts(

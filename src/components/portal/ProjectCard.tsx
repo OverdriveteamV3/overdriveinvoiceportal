@@ -2,6 +2,7 @@
 
 import Link from "next/link";
 import { useId, useState } from "react";
+import JobProgress from "@/components/portal/JobProgress";
 import type { PortalProjectCard } from "@/lib/crm/portal-demo-projects";
 import { formatCents } from "@/lib/crm/money";
 import { revisionMeter } from "@/lib/crm/revisions";
@@ -137,6 +138,7 @@ export default function ProjectCard({ project, locale }: Props) {
               {project.nextActionDue ? ` · ${project.nextActionDue}` : ""}
             </p>
           ) : null}
+          <JobProgress stage={project.stage} es={es} />
         </div>
 
         <div className="od-project-metrics">
@@ -182,8 +184,8 @@ export default function ProjectCard({ project, locale }: Props) {
             </div>
             <p>
               {es
-                ? `${meter.remaining} incluidas restantes`
-                : `${meter.remaining} included remaining`}
+                ? `Ronda ${Math.min(project.roundsUsed + 1, project.revisionAllowance)} de ${project.revisionAllowance}`
+                : `Round ${Math.min(project.roundsUsed + 1, project.revisionAllowance)} of ${project.revisionAllowance}`}
             </p>
           </div>
         </div>

@@ -1,22 +1,23 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
-import Link from "next/link";
-import { adminViewPath, type CrmView } from "@/components/admin/admin-nav";
+import AdminIcon from "@/components/admin/AdminIcons";
+import { type CrmView } from "@/components/admin/admin-nav";
 import AdminSupportPanel from "@/components/admin/AdminSupportPanel";
-import { formatPhoneNumber } from "@/lib/client-form";
-import { formatCents, budgetMeter } from "@/lib/crm/money";
+import PipelineBoard from "@/components/admin/PipelineBoard";
+import { formatCents } from "@/lib/crm/money";
+import { columnForStage, PIPELINE_COLUMNS } from "@/lib/crm/pipeline-map";
+import { pipelinePhasePlan, type PipelineTask } from "@/lib/crm/pipeline-tasks";
+import { JOB_PROGRESS_STEPS, jobProgressIndex } from "@/lib/crm/portal-decisions";
 import { revisionMeter } from "@/lib/crm/revisions";
 import {
   PROJECT_STAGE_LABELS,
-  SALES_STAGE_LABELS,
-  SALES_STAGES,
-  isOpenPipelineStage,
   onboardingPercent,
   type ProjectStage,
   type SalesStage,
 } from "@/lib/crm/stages";
+import { fetchRecordById } from "@/lib/storage/dbClient";
 
 type Opportunity = {
   id: string;
@@ -29,12 +30,23 @@ type Opportunity = {
   follow_up_on: string | null;
   owner_profile_id: string;
   archived_at: string | null;
+  lifecycle?: string;
+  intake?: Record<string, unknown> | null;
   service_interest: string;
+  budget_range?: string;
+  desired_timeline?: string;
+  preferred_contact?: string;
   campaign?: string;
   description?: string;
   created_at: string;
   updated_at: string;
-  clients?: { display_name?: string; company_name?: string; email?: string } | null;
+  clients?: {
+    display_name?: string;
+    company_name?: string;
+    email?: string;
+    phone?: string;
+    website?: string;
+  } | null;
 };
 
 async function readJson(response: Response) {
@@ -47,45 +59,55 @@ export default function AdminCrmPanel({ view }: { view: CrmView }) {
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [opportunities, setOpportunities] = useState<Opportunity[]>([]);
-  const [orders, setOrders] = useState<Array<Record<string, unknown>>>([]);
+  const [pipelinePhases, setPipelinePhases] = useState(() => pipelinePhasePlan(null));
   const [projects, setProjects] = useState<Array<Record<string, unknown>>>([]);
   const [invoices, setInvoices] = useState<Array<Record<string, unknown>>>([]);
   const [tasks, setTasks] = useState<Array<Record<string, unknown>>>([]);
-  const [budgets, setBudgets] = useState<Array<Record<string, unknown>>>([]);
-  const [listMode, setListMode] = useState(false);
-  const [totals, setTotals] = useState<PipelineTotals | null>(null);
-
-  const load = useCallback(async () => {
-    setLoading(true);
-    setError(null);
+  const [money, setMoney] = useState<{
+    outstandingCents: number;
+    quotePipelineCents: number;
+    collectedCents: number;
+    quoteCount: number;
+    openInvoiceCount: number;
+  } | null>(null);
+  const load = useCallback(async (quiet = false) => {
+    if (!quiet) {
+      setLoading(true);
+      setError(null);
+    }
     try {
-      if (view === "pipeline" || view === "prospects") {
-        const [opportunityBody, overviewBody] = await Promise.all([
-          readJson(await fetch("/api/crm/opportunities")),
-          view === "pipeline"
-            ? fetch("/api/crm/overview").then((response) => (response.ok ? response.json() : null))
-            : Promise.resolve(null),
-        ]);
+      if (view === "pipeline") {
+        const opportunityBody = await readJson(await fetch("/api/crm/opportunities"));
         setOpportunities(opportunityBody.opportunities ?? []);
-        setTotals(overviewBody);
-      } else if (view === "orders") {
-        setOrders((await readJson(await fetch("/api/crm/orders"))).orders ?? []);
       } else if (view === "projects") {
-        setProjects((await readJson(await fetch("/api/crm/projects"))).projects ?? []);
+        const [projectBody, opportunityBody] = await Promise.all([
+          readJson(await fetch("/api/crm/projects")),
+          readJson(await fetch("/api/crm/opportunities")),
+        ]);
+        setProjects(projectBody.projects ?? []);
+        setOpportunities(opportunityBody.opportunities ?? []);
+        const preset = await fetchRecordById("pipeline-phase-presets").catch(() => null);
+        setPipelinePhases(pipelinePhasePlan(preset?.record.data ?? null));
       } else if (view === "wallet") {
-        const [invoiceBody, budgetBody] = await Promise.all([
+        const [invoiceBody, overviewBody] = await Promise.all([
           readJson(await fetch("/api/crm/invoices")),
-          readJson(await fetch("/api/crm/budgets")),
+          readJson(await fetch("/api/crm/overview")),
         ]);
         setInvoices(invoiceBody.invoices ?? []);
-        setBudgets(budgetBody.projects ?? []);
+        setMoney({
+          outstandingCents: Number(overviewBody.outstandingCents ?? 0),
+          quotePipelineCents: Number(overviewBody.openPipelineCents ?? 0),
+          collectedCents: Number(overviewBody.netCollectedCents ?? 0),
+          quoteCount: Number(overviewBody.quoteCount ?? 0),
+          openInvoiceCount: Number(overviewBody.openInvoiceCount ?? 0),
+        });
       } else if (view === "tasks") {
         setTasks((await readJson(await fetch("/api/crm/tasks"))).tasks ?? []);
       }
     } catch (loadError) {
       setError(loadError instanceof Error ? loadError.message : "Could not load this view.");
     } finally {
-      setLoading(false);
+      if (!quiet) setLoading(false);
     }
   }, [view]);
 
@@ -106,7 +128,7 @@ export default function AdminCrmPanel({ view }: { view: CrmView }) {
           body: JSON.stringify(body),
         })
       );
-      await load();
+      await load(true);
       return true;
     } catch (postError) {
       setError(postError instanceof Error ? postError.message : "Request failed.");
@@ -123,35 +145,31 @@ export default function AdminCrmPanel({ view }: { view: CrmView }) {
       ) : null}
       {loading ? <p className="text-sm text-zinc-500">Loading…</p> : null}
 
-      {!loading && view === "prospects" ? (
-        <Prospects
-          opportunities={opportunities}
-          onCreate={(body) => post("/api/crm/opportunities", body)}
-        />
-      ) : null}
-
       {!loading && view === "pipeline" ? (
-        <Pipeline
+        <PipelineBoard
           opportunities={opportunities}
-          totals={totals}
-          listMode={listMode}
-          onToggle={() => setListMode((value) => !value)}
           onCreate={(body) => post("/api/crm/opportunities", body)}
           onStage={(id, stage) => post(`/api/crm/opportunities/${id}`, { action: "stage", stage })}
-        />
-      ) : null}
-
-      {!loading && view === "orders" ? (
-        <OrderList
-          orders={orders}
-          onAccept={(agreementId) => post("/api/crm/orders", { action: "accept-agreement", agreementId })}
+          onSave={(id, draft) =>
+            post(`/api/crm/opportunities/${id}`, { action: "update", ...draft })
+          }
+          onDelete={(id) =>
+            post(`/api/crm/opportunities/${id}`, {
+              action: "archive",
+              reason: "Removed from pipeline",
+            })
+          }
+          onNote={(id, note) => post(`/api/crm/opportunities/${id}`, { action: "pipeline", note })}
         />
       ) : null}
 
       {!loading && view === "projects" ? (
         <ProjectList
           projects={projects}
+          opportunities={opportunities}
+          pipelinePhases={pipelinePhases}
           onStage={(id, stage) => post(`/api/crm/projects/${id}`, { action: "stage", stage })}
+          onPipeline={(id, checks) => post(`/api/crm/opportunities/${id}`, { action: "pipeline", checks })}
           onOnboarding={(id, itemId, state) =>
             post(`/api/crm/projects/${id}`, { action: "onboarding", itemId, state })
           }
@@ -160,696 +178,31 @@ export default function AdminCrmPanel({ view }: { view: CrmView }) {
           }
           onRevision={(projectId, title) => post("/api/crm/revisions", { projectId, title, body: title })}
           onAcceptRevision={(id) => post(`/api/crm/revisions/${id}`, { action: "accept" })}
-          onInvite={(projectId, email) => post("/api/portal/invites", { projectId, email })}
         />
       ) : null}
 
       {!loading && view === "wallet" ? (
-        <div className="space-y-8">
-          <section className="space-y-3">
-            <h3 className="text-sm font-semibold text-zinc-900">Collected</h3>
-            <PaymentList
-              invoices={invoices}
-              onIssue={(invoiceId) => post("/api/crm/invoices", { action: "issue", invoiceId })}
-              onManual={(body) => post("/api/crm/payments/manual", body)}
-            />
-          </section>
-          <section className="space-y-3">
-            <h3 className="text-sm font-semibold text-zinc-900">Internal budgets</h3>
-            <BudgetList
-              projects={budgets}
-              onSave={(id, category, amount) => post(`/api/crm/projects/${id}`, { action: "budget", category, amount })}
-            />
-          </section>
-        </div>
+        <WalletBoard
+          money={money}
+          invoices={invoices}
+          onIssue={(invoiceId) => post("/api/crm/invoices", { action: "issue", invoiceId })}
+          onManual={(body) => post("/api/crm/payments/manual", body)}
+          onUpdate={(body) => post("/api/crm/invoices", { action: "update", ...body })}
+          onDelete={(invoiceId) => post("/api/crm/invoices", { action: "delete", invoiceId })}
+        />
       ) : null}
 
       {!loading && view === "tasks" ? (
-        <TaskList tasks={tasks} onComplete={(id) => post("/api/crm/tasks", { id })} />
+        <TaskList
+          tasks={tasks}
+          onCreate={(body, dueOn) => post("/api/crm/tasks", { action: "create", body, dueOn })}
+          onUpdate={(id, body, dueOn) => post("/api/crm/tasks", { action: "update", id, body, dueOn })}
+          onDelete={(id) => post("/api/crm/tasks", { action: "delete", id })}
+          onDone={(id, done) => post("/api/crm/tasks", { action: "complete", id, done })}
+        />
       ) : null}
 
     </div>
-  );
-}
-
-const SOURCE_LABELS: Record<string, string> = {
-  manual: "Manual",
-  phone: "Phone",
-  referral: "Referral",
-  email: "Email",
-  social: "Social",
-  existing_client: "Existing client",
-  website: "Website",
-};
-
-function daysInStage(updatedAt: string) {
-  return Math.max(0, Math.floor((Date.now() - new Date(updatedAt).getTime()) / 86400000));
-}
-
-const SOCIAL_PLATFORMS = [
-  ["instagram", "Instagram"],
-  ["tiktok", "TikTok"],
-  ["x", "X"],
-  ["snapchat", "Snapchat"],
-  ["youtube", "YouTube"],
-  ["linkedin", "LinkedIn"],
-] as const;
-
-const EXECUTION_OPTIONS = [
-  { value: "great", label: "Great", tag: "border-green-200 bg-green-100 text-green-800" },
-  { value: "ok", label: "Ok", tag: "border-blue-200 bg-blue-100 text-blue-800" },
-  { value: "unknown", label: "Unknown", tag: "border-orange-200 bg-orange-100 text-orange-800" },
-] as const;
-
-type ExecutionRating = (typeof EXECUTION_OPTIONS)[number]["value"];
-
-function executionFromDescription(description: string) {
-  const match = /^execution:(great|ok|unknown)\b/.exec(description.trim());
-  return match ? (match[1] as ExecutionRating) : null;
-}
-
-function ExecutionMenu({
-  value,
-  onChange,
-}: {
-  value: ExecutionRating;
-  onChange: (value: ExecutionRating) => void;
-}) {
-  const [open, setOpen] = useState(false);
-  const current = EXECUTION_OPTIONS.find((option) => option.value === value) ?? EXECUTION_OPTIONS[2];
-
-  return (
-    <div className="relative mt-1">
-      <button
-        type="button"
-        aria-haspopup="listbox"
-        aria-expanded={open}
-        onClick={() => setOpen((currentOpen) => !currentOpen)}
-        className={`flex w-full items-center justify-between rounded-full border px-3 py-2 text-left text-[13px] font-semibold ${current.tag}`}
-      >
-        {current.label}
-        <span aria-hidden className="text-[10px]">▼</span>
-      </button>
-      {open ? (
-        <ul role="listbox" aria-label="Probable execution" className="absolute z-10 mt-1 w-full space-y-1 rounded-lg border border-zinc-200 bg-white p-1 shadow-lg">
-          {EXECUTION_OPTIONS.map((option) => (
-            <li key={option.value}>
-              <button
-                type="button"
-                role="option"
-                aria-selected={option.value === value}
-                className={`w-full rounded-full border px-3 py-1.5 text-left text-[13px] font-semibold ${option.tag}`}
-                onClick={() => {
-                  onChange(option.value);
-                  setOpen(false);
-                }}
-              >
-                {option.label}
-              </button>
-            </li>
-          ))}
-        </ul>
-      ) : null}
-      <input type="hidden" name="execution" value={value} />
-    </div>
-  );
-}
-
-function prospectSourceLabel(source: string, campaign: string) {
-  if (source === "website" && campaign) return `Search · ${campaign}`;
-  if (source === "social") {
-    const [platform, ...rest] = campaign.split(" ");
-    const name = SOCIAL_PLATFORMS.find(([value]) => value === platform)?.[1] ?? "Social media";
-    const handle = rest.join(" ");
-    return handle ? `${name} · ${handle}` : name;
-  }
-  if (source === "referral") {
-    const channel = campaign === "email" ? "Email" : "Phone";
-    return `Referral · ${channel}`;
-  }
-  return SOURCE_LABELS[source] ?? source;
-}
-
-function Prospects({
-  opportunities,
-  onCreate,
-}: {
-  opportunities: Opportunity[];
-  onCreate: (body: Record<string, string>) => void;
-}) {
-  const prospects = opportunities.filter((row) => !row.archived_at && row.stage === "new_lead");
-  const [sourceKind, setSourceKind] = useState<"search" | "social" | "referral">("search");
-  const [execution, setExecution] = useState<ExecutionRating>("unknown");
-  const [phone, setPhone] = useState("");
-
-  return (
-    <div className="space-y-5">
-      <form
-        className="rounded-xl border border-zinc-200 bg-zinc-50 p-4"
-        onSubmit={(event) => {
-          event.preventDefault();
-          const form = new FormData(event.currentTarget);
-          const kind = String(form.get("sourceKind") ?? "search");
-          let source = "website";
-          let campaign = "";
-          if (kind === "social") {
-            source = "social";
-            const platform = String(form.get("platform") ?? "instagram");
-            let handle = String(form.get("handle") ?? "").trim();
-            if (handle && !handle.startsWith("@")) handle = `@${handle}`;
-            campaign = [platform, handle].filter(Boolean).join(" ");
-          } else if (kind === "referral") {
-            source = "referral";
-            campaign = String(form.get("referralChannel") ?? "phone") === "email" ? "email" : "phone";
-          } else {
-            source = "website";
-            campaign = String(form.get("searchQuery") ?? "").trim();
-          }
-          onCreate({
-            displayName: String(form.get("displayName") ?? ""),
-            companyName: String(form.get("companyName") ?? ""),
-            title: String(form.get("title") ?? ""),
-            email: String(form.get("email") ?? ""),
-            phone: String(form.get("phone") ?? ""),
-            source,
-            campaign,
-            serviceInterest: String(form.get("serviceInterest") ?? ""),
-            description: `execution:${String(form.get("execution") ?? "unknown")}`,
-            nextAction: "Qualify this potential job",
-          });
-          event.currentTarget.reset();
-          setSourceKind("search");
-          setExecution("unknown");
-          setPhone("");
-        }}
-      >
-        <h3 className="text-sm font-semibold text-zinc-900">Add a potential job</h3>
-        <p className="mt-1 text-xs text-zinc-500">
-          Agents use this for work that is not a project yet. It starts in the pipeline as a new lead.
-        </p>
-        <div className="mt-3 grid gap-3 md:grid-cols-3">
-          <label className="text-xs font-medium text-zinc-600">
-            Name
-            <input name="displayName" required className="field mt-1" placeholder="Alex Rivera" />
-          </label>
-          <label className="text-xs font-medium text-zinc-600">
-            Company
-            <input name="companyName" className="field mt-1" placeholder="Northline" />
-          </label>
-          <label className="text-xs font-medium text-zinc-600">
-            Potential job
-            <input name="title" required className="field mt-1" placeholder="Website redesign" />
-          </label>
-          <label className="text-xs font-medium text-zinc-600">
-            Email
-            <input name="email" type="email" className="field mt-1" placeholder="name@company.com" />
-          </label>
-          <label className="text-xs font-medium text-zinc-600">
-            Phone
-            <input
-              name="phone"
-              type="tel"
-              inputMode="tel"
-              autoComplete="tel"
-              className="field mt-1"
-              placeholder="(555) 555-5555"
-              value={phone}
-              onChange={(event) => setPhone(formatPhoneNumber(event.target.value))}
-            />
-          </label>
-          <label className="text-xs font-medium text-zinc-600">
-            Source
-            <select
-              name="sourceKind"
-              className="field mt-1"
-              value={sourceKind}
-              onChange={(event) => setSourceKind(event.target.value as "search" | "social" | "referral")}
-            >
-              <option value="search">Search</option>
-              <option value="social">Social media</option>
-              <option value="referral">Referral</option>
-            </select>
-          </label>
-          {sourceKind === "search" ? (
-            <label className="text-xs font-medium text-zinc-600 md:col-span-2">
-              Google search
-              <input
-                name="searchQuery"
-                required
-                className="field mt-1"
-                placeholder="www.example.com or keyword"
-              />
-            </label>
-          ) : null}
-          {sourceKind === "social" ? (
-            <>
-              <label className="text-xs font-medium text-zinc-600">
-                Platform
-                <select name="platform" className="field mt-1" defaultValue="instagram">
-                  {SOCIAL_PLATFORMS.map(([value, label]) => (
-                    <option key={value} value={value}>{label}</option>
-                  ))}
-                </select>
-              </label>
-              <label className="text-xs font-medium text-zinc-600">
-                Handle
-                <input name="handle" required className="field mt-1" placeholder="@handle" />
-              </label>
-            </>
-          ) : null}
-          {sourceKind === "referral" ? (
-            <label className="text-xs font-medium text-zinc-600 md:col-span-2">
-              Referral source
-              <select name="referralChannel" className="field mt-1" defaultValue="phone">
-                <option value="phone">Phone</option>
-                <option value="email">Email</option>
-              </select>
-            </label>
-          ) : null}
-          <div className="text-xs font-medium text-zinc-600">
-            Probable execution
-            <ExecutionMenu value={execution} onChange={setExecution} />
-          </div>
-        </div>
-        <label className="mt-3 block text-xs font-medium text-zinc-600">
-          Service
-          <input name="serviceInterest" className="field mt-1" placeholder="Website Development" />
-        </label>
-        <button className="btn mt-3 text-xs" type="submit">Add potential job</button>
-      </form>
-
-      {prospects.length === 0 ? (
-        <p className="rounded-xl border border-dashed border-zinc-300 bg-zinc-50 px-4 py-8 text-center text-sm text-zinc-500">
-          No potential jobs yet.
-        </p>
-      ) : (
-        <ul className="space-y-2">
-          {prospects.map((row) => (
-            <li key={row.id} className="rounded-xl border border-zinc-200 bg-white px-4 py-3">
-              <div className="flex items-start justify-between gap-3">
-                <div className="min-w-0">
-                  <p className="truncate text-sm font-semibold text-zinc-900">
-                    {row.clients?.display_name || "Client"}
-                  </p>
-                  <p className="truncate text-sm text-zinc-600">{row.title}</p>
-                </div>
-                <div className="flex shrink-0 items-center gap-2">
-                  {executionFromDescription(row.description ?? "") ? (
-                    <span
-                      className={`rounded-full border px-2 py-0.5 text-[11px] font-semibold ${
-                        EXECUTION_OPTIONS.find((option) => option.value === executionFromDescription(row.description ?? ""))?.tag
-                      }`}
-                    >
-                      {EXECUTION_OPTIONS.find((option) => option.value === executionFromDescription(row.description ?? ""))?.label}
-                    </span>
-                  ) : null}
-                  <p className="text-[11px] font-semibold uppercase tracking-wide text-zinc-400">
-                    {prospectSourceLabel(row.source, row.campaign ?? "")}
-                  </p>
-                </div>
-              </div>
-              <p className="mt-1 truncate text-xs text-zinc-500">
-                {[row.clients?.company_name, row.clients?.email, row.service_interest].filter(Boolean).join(" · ") || "New lead"}
-              </p>
-            </li>
-          ))}
-        </ul>
-      )}
-    </div>
-  );
-}
-
-type PipelineTotals = {
-  openPipelineCents: number;
-  invoicedCents: number;
-  netCollectedCents: number;
-  overdueCents: number;
-  openTasks: number;
-  projects: number;
-};
-
-function pipelineLane(stage: string): "submission" | "accepted" | "negotiate" | "declined" {
-  if (stage === "negotiation") return "negotiate";
-  if (stage === "closed_lost") return "declined";
-  if (stage === "new_lead" || stage === "quote_preparation" || stage === "quote_sent") return "submission";
-  return "accepted";
-}
-
-function Pipeline({
-  opportunities,
-  totals,
-  listMode,
-  onToggle,
-  onCreate,
-  onStage,
-}: {
-  opportunities: Opportunity[];
-  totals: PipelineTotals | null;
-  listMode: boolean;
-  onToggle: () => void;
-  onCreate: (body: Record<string, string>) => void;
-  onStage: (id: string, stage: string) => void;
-}) {
-  const open = opportunities.filter((row) => !row.archived_at);
-  const pipeline = open.filter((row) => isOpenPipelineStage(row.stage));
-  const pipelineValue = pipeline.reduce((sum, row) => sum + row.estimated_value_cents, 0);
-  const today = new Date().toISOString().slice(0, 10);
-  const followUps = open.filter((row) => row.follow_up_on && row.follow_up_on <= today).length;
-  const stale = open.filter((row) => daysInStage(row.updated_at) >= 7).length;
-
-  return (
-    <div className="space-y-5">
-      <div className="grid gap-3 sm:grid-cols-3">
-        <PipelineStat
-          label="Open pipeline"
-          value={String(pipeline.length)}
-          detail={`${formatCents(pipelineValue)} estimated. Not revenue.`}
-          meter={pipeline.length === 0 ? 0 : 100}
-        />
-        <PipelineStat
-          label="Follow-ups due"
-          value={String(followUps)}
-          detail={followUps === 0 ? "None dated for today or earlier." : "Dated for today or earlier."}
-          meter={open.length === 0 ? 0 : Math.round((followUps / open.length) * 100)}
-        />
-        <PipelineStat
-          label="Sitting 7+ days"
-          value={String(stale)}
-          detail="Unchanged in the current stage."
-          meter={open.length === 0 ? 0 : Math.round((stale / open.length) * 100)}
-        />
-        {totals ? (
-          <>
-            <DashboardStat
-              label="Open pipeline"
-              value={formatCents(totals.openPipelineCents)}
-              detail="Estimates, not revenue"
-            />
-            <DashboardStat
-              label="Invoiced"
-              value={formatCents(totals.invoicedCents)}
-              detail="Issued CRM invoices"
-            />
-            <DashboardStat
-              label="Net collected"
-              value={formatCents(totals.netCollectedCents)}
-              detail="Succeeded payments minus refunds"
-            />
-            <DashboardStat
-              label="Overdue"
-              value={formatCents(totals.overdueCents)}
-              detail="Outstanding past due"
-            />
-            <DashboardStat
-              label="Projects"
-              value={String(totals.projects)}
-              detail={`${totals.openTasks} open tasks`}
-              href={adminViewPath("projects", "pipeline")}
-            />
-          </>
-        ) : null}
-      </div>
-
-      <form
-        className="rounded-xl border border-zinc-200 bg-zinc-50 p-4"
-        onSubmit={(event) => {
-          event.preventDefault();
-          const form = new FormData(event.currentTarget);
-          onCreate({
-            displayName: String(form.get("displayName") ?? ""),
-            title: String(form.get("title") ?? ""),
-            email: String(form.get("email") ?? ""),
-            source: String(form.get("source") ?? "manual"),
-            serviceInterest: String(form.get("serviceInterest") ?? ""),
-          });
-          event.currentTarget.reset();
-        }}
-      >
-        <div className="mb-3 flex items-center justify-between gap-3">
-          <h3 className="text-sm font-semibold text-zinc-900">Add a prospect</h3>
-          <div className="flex rounded-md border border-zinc-200 bg-white p-0.5" role="group" aria-label="Pipeline layout">
-            <button
-              type="button"
-              className={`rounded px-2.5 py-1 text-xs font-medium ${listMode ? "text-zinc-500" : "bg-zinc-900 text-white"}`}
-              aria-pressed={!listMode}
-              onClick={() => {
-                if (listMode) onToggle();
-              }}
-            >
-              Board
-            </button>
-            <button
-              type="button"
-              className={`rounded px-2.5 py-1 text-xs font-medium ${listMode ? "bg-zinc-900 text-white" : "text-zinc-500"}`}
-              aria-pressed={listMode}
-              onClick={() => {
-                if (!listMode) onToggle();
-              }}
-            >
-              List
-            </button>
-          </div>
-        </div>
-        <div className="grid gap-3 md:grid-cols-4">
-          <label className="text-xs font-medium text-zinc-600">
-            Name
-            <input name="displayName" required className="field mt-1" placeholder="Harbor Studio" />
-          </label>
-          <label className="text-xs font-medium text-zinc-600">
-            Project
-            <input name="title" required className="field mt-1" placeholder="Website redesign" />
-          </label>
-          <label className="text-xs font-medium text-zinc-600">
-            Email
-            <input name="email" type="email" className="field mt-1" placeholder="name@company.com" />
-          </label>
-          <label className="text-xs font-medium text-zinc-600">
-            Source
-            <select name="source" className="field mt-1" defaultValue="manual">
-              {Object.entries(SOURCE_LABELS)
-                .filter(([value]) => value !== "website")
-                .map(([value, label]) => (
-                  <option key={value} value={value}>{label}</option>
-                ))}
-            </select>
-          </label>
-        </div>
-        <button className="btn mt-3 text-xs" type="submit">Add prospect</button>
-      </form>
-
-      {open.length === 0 ? (
-        <p className="rounded-xl border border-dashed border-zinc-300 bg-zinc-50 px-4 py-8 text-center text-sm text-zinc-500">
-          No open opportunities yet. Add a prospect to start the board.
-        </p>
-      ) : listMode ? (
-        <ul className="space-y-2">
-          {open.map((row) => (
-            <OpportunityCard key={row.id} row={row} onStage={onStage} />
-          ))}
-        </ul>
-      ) : (
-        <div className="grid gap-3 xl:grid-cols-4">
-          {(
-            [
-              ["submission", "New submissions", "border-blue-200 bg-blue-50"],
-              ["accepted", "Accepted", "border-emerald-200 bg-emerald-50"],
-              ["negotiate", "Negotiate", "border-amber-200 bg-amber-50"],
-              ["declined", "Declined", "border-zinc-200 bg-zinc-50"],
-            ] as const
-          ).map(([lane, label, tone]) => {
-            const rows = open.filter((row) => pipelineLane(row.stage) === lane);
-            return (
-              <section key={lane} className={`rounded-xl border p-3 ${tone}`}>
-                <div className="mb-3 flex items-center justify-between">
-                  <h3 className="text-sm font-semibold text-zinc-900">{label}</h3>
-                  <span className="text-xs font-semibold text-zinc-500">{rows.length}</span>
-                </div>
-                {rows.length === 0 ? (
-                  <p className="text-xs text-zinc-500">Nothing in this lane.</p>
-                ) : (
-                  <div className="space-y-2">
-                    {rows.map((row) => (
-                      <article key={row.id} className="rounded-lg border border-white bg-white p-3 text-sm">
-                        <p className="font-semibold text-zinc-900">{row.clients?.display_name || "Client"}</p>
-                        <p className="truncate text-zinc-600">{row.title}</p>
-                        <p className="mt-1 text-[11px] text-zinc-500">
-                          {row.stage === "quote_sent" ? "Quoted" : SALES_STAGE_LABELS[row.stage]}
-                        </p>
-                      </article>
-                    ))}
-                  </div>
-                )}
-              </section>
-            );
-          })}
-        </div>
-      )}
-    </div>
-  );
-}
-
-function DashboardStat({
-  label,
-  value,
-  detail,
-  href,
-}: {
-  label: string;
-  value: string;
-  detail: string;
-  href?: string;
-}) {
-  const body = (
-    <>
-      <p className="text-xs font-medium uppercase tracking-wide text-zinc-500">{label}</p>
-      <p className="mt-1 text-lg font-semibold text-zinc-900">{value}</p>
-      <p className="text-xs text-zinc-500">{detail}</p>
-    </>
-  );
-  if (!href) {
-    return <article className="rounded-lg border border-zinc-200 bg-white p-4">{body}</article>;
-  }
-  return (
-    <Link href={href} className="rounded-lg border border-zinc-200 bg-white p-4 transition hover:border-zinc-400">
-      {body}
-    </Link>
-  );
-}
-
-function PipelineStat({
-  label,
-  value,
-  detail,
-  meter,
-}: {
-  label: string;
-  value: string;
-  detail: string;
-  meter: number;
-}) {
-  return (
-    <article className="rounded-xl border border-zinc-200 bg-white p-3">
-      <p className="text-[11px] font-semibold uppercase tracking-wide text-zinc-500">{label}</p>
-      <p className="mt-1 text-2xl font-semibold tracking-tight text-zinc-900">{value}</p>
-      <p className="mt-1 text-xs text-zinc-500">{detail}</p>
-      <div className="mt-2 h-1.5 rounded-full bg-zinc-100" aria-hidden>
-        <div className="h-1.5 rounded-full bg-zinc-900" style={{ width: `${Math.max(0, Math.min(100, meter))}%` }} />
-      </div>
-    </article>
-  );
-}
-
-function OpportunityCard({
-  row,
-  onStage,
-}: {
-  row: Opportunity;
-  onStage: (id: string, stage: string) => void;
-}) {
-  const ageDays = daysInStage(row.updated_at);
-  const agePercent = Math.min(100, Math.round((ageDays / 14) * 100));
-  return (
-    <article className="rounded-xl border border-zinc-200 bg-white p-4 text-sm">
-      <div className="flex items-start justify-between gap-3">
-        <div className="min-w-0">
-          <p className="font-semibold text-zinc-900">{row.clients?.display_name || "Client"}</p>
-          <p className="truncate text-zinc-600">{row.title}</p>
-        </div>
-        <p className="shrink-0 text-right">
-          <span className="block text-base font-semibold tabular-nums text-zinc-900">
-            {formatCents(row.estimated_value_cents, row.currency)}
-          </span>
-          <span className="text-[10px] uppercase tracking-wide text-zinc-400">Estimate</span>
-        </p>
-      </div>
-      <p className="mt-2 text-xs text-zinc-500">
-        {SOURCE_LABELS[row.source] ?? row.source}
-        {row.service_interest ? ` · ${row.service_interest}` : ""}
-        {row.follow_up_on ? ` · Follow up ${row.follow_up_on}` : ""}
-      </p>
-      <p className="mt-2 text-xs text-zinc-800">{row.next_action || "No next action"}</p>
-      <div className="mt-2">
-        <div className="flex justify-between text-[10px] text-zinc-500">
-          <span>{ageDays} day{ageDays === 1 ? "" : "s"} in this stage</span>
-          <span>{ageDays >= 7 ? "Needs attention" : "Recent"}</span>
-        </div>
-        <div className="mt-1 h-1.5 rounded-full bg-zinc-100" aria-hidden>
-          <div className={`h-1.5 rounded-full ${ageDays >= 7 ? "bg-amber-500" : "bg-zinc-900"}`} style={{ width: `${Math.max(agePercent, ageDays > 0 ? 8 : 0)}%` }} />
-        </div>
-      </div>
-      <div className="mt-3 grid gap-2 sm:grid-cols-[1fr_auto_auto]">
-        <select
-          className="field text-xs"
-          aria-label={`Stage for ${row.title}`}
-          value={row.stage}
-          onChange={(event) => onStage(row.id, event.target.value)}
-        >
-          {SALES_STAGES.map((stage) => (
-            <option key={stage} value={stage}>
-              {SALES_STAGE_LABELS[stage]}
-            </option>
-          ))}
-        </select>
-        <a className="btn-outline text-center text-xs" href={`/invoice?opportunity=${row.id}`}>
-          Quote
-        </a>
-        <button
-          type="button"
-          className="btn-outline text-xs"
-          onClick={async () => {
-            try {
-              const payload = await readJson(
-                await fetch(`/api/crm/quotes?opportunityId=${row.id}`)
-              );
-              const latest = payload.versions?.[0];
-              if (!latest) {
-                window.alert("Save a quote version from the editor first.");
-                return;
-              }
-              await readJson(
-                await fetch(`/api/crm/quotes/${latest.id}/accept`, { method: "POST" })
-              );
-              window.location.href = "/admin?view=orders";
-            } catch (acceptError) {
-              window.alert(acceptError instanceof Error ? acceptError.message : "Could not accept the quote.");
-            }
-          }}
-        >
-          Accept latest
-        </button>
-      </div>
-    </article>
-  );
-}
-
-function OrderList({
-  orders,
-  onAccept,
-}: {
-  orders: Array<Record<string, unknown>>;
-  onAccept: (agreementId: string) => void;
-}) {
-  if (orders.length === 0) return <p className="text-sm text-zinc-500">No orders yet. Accept a quote version to create one.</p>;
-  return (
-    <ul className="space-y-2">
-      {orders.map((order) => {
-        const agreement = Array.isArray(order.agreements) ? order.agreements[0] : order.agreements;
-        const agreementId = (agreement as { id?: string } | null)?.id;
-        const status = (agreement as { status?: string } | null)?.status;
-        return (
-          <li key={String(order.id)} className="rounded-lg border border-zinc-200 bg-white p-4 text-sm">
-            <p className="font-medium">{String(order.document_number)} · {String(order.status).replaceAll("_", " ")}</p>
-            <p className="text-zinc-600">{formatCents(Number(order.total_cents), String(order.currency))}</p>
-            <p className="text-xs text-zinc-500">Agreement: {status || "none"}. Accepting the agreement does not mark any invoice paid.</p>
-            {agreementId && status !== "accepted" ? (
-              <button type="button" className="btn mt-2 text-xs" onClick={() => onAccept(agreementId)}>
-                Record agreement acceptance
-              </button>
-            ) : null}
-          </li>
-        );
-      })}
-    </ul>
   );
 }
 
@@ -859,9 +212,6 @@ const DELIVERY_GROUPS: Array<{ title: string; stages: ProjectStage[] }> = [
   { title: "Review", stages: ["client_review", "revisions"] },
   { title: "Finish", stages: ["awaiting_final_payment", "ready_to_launch", "delivered", "support"] },
 ];
-
-const PROJECT_STEPS = ["onboarding", "delivery", "revisions", "client"] as const;
-type ProjectStep = (typeof PROJECT_STEPS)[number];
 
 type OnboardingItem = { id: string; label: string; required: boolean; state: string; notes?: string };
 
@@ -893,10 +243,6 @@ function clientInitials(name: string) {
   return letters || "C";
 }
 
-function clientWebsite(value: string) {
-  return /^https?:\/\//i.test(value) ? value : `https://${value}`;
-}
-
 const NOTE_PAGE_BREAK = "\f";
 
 function splitNotePages(notes: string): string[] {
@@ -912,25 +258,510 @@ function joinNotePages(pages: string[]): string {
   return kept.join(NOTE_PAGE_BREAK);
 }
 
+function TaskCheck({
+  checked,
+  label,
+  detail,
+  onToggle,
+  noteLabel,
+  onNote,
+  hasNotes,
+  disabled = false,
+  trailing,
+}: {
+  checked: boolean;
+  label: string;
+  detail?: string;
+  onToggle: () => void;
+  noteLabel?: string;
+  onNote?: () => void;
+  hasNotes?: boolean;
+  disabled?: boolean;
+  trailing?: ReactNode;
+}) {
+  return (
+    <li className="flex items-center gap-3 px-4 py-2">
+      <button
+        type="button"
+        role="checkbox"
+        aria-checked={checked}
+        aria-label={checked ? `Mark ${label} open` : `Mark ${label} done`}
+        disabled={disabled}
+        onClick={onToggle}
+        className={`grid h-5 w-5 shrink-0 place-items-center rounded border disabled:cursor-default ${
+          checked ? "border-zinc-900 bg-zinc-900 text-white" : "border-zinc-300 bg-white text-zinc-300 hover:border-zinc-500"
+        }`}
+      >
+        <svg viewBox="0 0 24 24" className="h-3.5 w-3.5" aria-hidden="true">
+          <path d="M5 12.5 9.2 17 19 7" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" />
+        </svg>
+      </button>
+      <button type="button" className="min-w-0 flex-1 text-left disabled:cursor-default" disabled={disabled} onClick={onToggle}>
+        <span className={`block truncate text-sm ${checked ? "text-zinc-400 line-through" : "font-medium text-zinc-900"}`}>{label}</span>
+        {detail ? <span className="block truncate text-[11px] text-zinc-500">{detail}</span> : null}
+      </button>
+      {onNote ? (
+        <button
+          type="button"
+          className="shrink-0 rounded-md p-1 text-zinc-400 hover:bg-zinc-100 hover:text-zinc-700"
+          aria-label={noteLabel}
+          onClick={onNote}
+        >
+          {hasNotes ? <NoteIcon /> : <span className="text-[11px] font-medium">Note</span>}
+        </button>
+      ) : null}
+      {trailing}
+    </li>
+  );
+}
+
+function pipelineWork(opportunity: Opportunity | undefined) {
+  const pipeline =
+    opportunity?.intake && typeof opportunity.intake.pipeline === "object" && opportunity.intake.pipeline
+      ? (opportunity.intake.pipeline as { checks?: unknown; tasks?: unknown })
+      : null;
+  const checks: Record<string, string[]> = {};
+  if (pipeline?.checks && typeof pipeline.checks === "object" && !Array.isArray(pipeline.checks)) {
+    for (const [key, value] of Object.entries(pipeline.checks as Record<string, unknown>)) {
+      if (Array.isArray(value)) checks[key] = value.map(String);
+    }
+  }
+  const tasks: Record<string, PipelineTask[]> = {};
+  if (pipeline?.tasks && typeof pipeline.tasks === "object" && !Array.isArray(pipeline.tasks)) {
+    for (const [key, value] of Object.entries(pipeline.tasks as Record<string, unknown>)) {
+      if (!Array.isArray(value)) continue;
+      tasks[key] = value.flatMap((entry) => {
+        if (!entry || typeof entry !== "object") return [];
+        const task = entry as { id?: unknown; label?: unknown };
+        const id = String(task.id ?? "");
+        const label = String(task.label ?? "");
+        return id && label ? [{ id, label }] : [];
+      });
+    }
+  }
+  return { checks, tasks };
+}
+
+function opportunityForProject(project: Record<string, unknown>, opportunities: Opportunity[]) {
+  const order = project.orders as { opportunity_id?: string } | Array<{ opportunity_id?: string }> | null;
+  const linked = Array.isArray(order) ? order[0] : order;
+  const opportunityId = String(linked?.opportunity_id ?? "");
+  if (opportunityId) return opportunities.find((row) => row.id === opportunityId);
+  const title = String(project.name ?? "").trim().toLowerCase();
+  return opportunities.find((row) => row.title.trim().toLowerCase() === title);
+}
+
+function ProjectCard({
+  project,
+  pipelinePhases,
+  opportunity,
+  onStage,
+  onOnboarding,
+  onOpenNote,
+  onRevision,
+  onAcceptRevision,
+  onPipeline,
+}: {
+  project: Record<string, unknown>;
+  pipelinePhases: Array<{ id: string; label: string; tasks: PipelineTask[] }>;
+  opportunity?: Opportunity;
+  onStage: (id: string, stage: string) => void;
+  onOnboarding: (projectId: string, itemId: string, state: string) => void;
+  onOpenNote: (projectId: string, item: OnboardingItem) => void;
+  onRevision: (projectId: string, title: string) => void;
+  onAcceptRevision: (id: string) => void;
+  onPipeline: (opportunityId: string, checks: Record<string, string[]>) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const id = String(project.id);
+  const items = (project.onboarding_items as OnboardingItem[]) ?? [];
+  const rounds = (project.revision_rounds as RevisionRound[]) ?? [];
+  const progress = onboardingPercent(items);
+  const meter = revisionMeter(Number(project.rounds_used ?? 0), Number(project.revision_allowance ?? 3));
+  const stage = String(project.stage) as ProjectStage;
+  const stageLabel = PROJECT_STAGE_LABELS[stage] ?? String(project.stage);
+  const client = project.clients as ProjectClient | null;
+  const companyName = client?.company_name?.trim() ?? "";
+  const personName = client?.display_name?.trim() ?? "";
+  const clientName = companyName || personName || "Client";
+  const projectName = String(project.name);
+  const path = DELIVERY_GROUPS.flatMap((group) => group.stages);
+  const place = path.indexOf(stage);
+  const openTasks = items.filter((item) => item.required && item.state !== "complete" && item.state !== "not_applicable").length;
+  const openRounds = rounds.filter((round) => round.state === "submitted" || round.state === "clarification_needed");
+  const pipeline = pipelineWork(opportunity);
+  const pipelineLists = pipelinePhases.map((phase) => ({
+    ...phase,
+    tasks: pipeline.tasks[phase.id] ?? phase.tasks,
+    done: new Set(pipeline.checks[phase.id] ?? []),
+  }));
+
+  function toggleDelivery(value: ProjectStage) {
+    const index = path.indexOf(value);
+    if (index < 0) return;
+    if (place === index) {
+      const previous = path[index - 1];
+      if (previous) onStage(id, previous);
+      return;
+    }
+    onStage(id, value);
+  }
+
+  return (
+    <article className="overflow-hidden rounded-2xl border border-zinc-200 bg-white">
+      <header>
+        <button
+          type="button"
+          className="flex w-full items-center gap-3 px-4 py-3 text-left"
+          aria-expanded={open}
+          onClick={() => setOpen((value) => !value)}
+        >
+          <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-zinc-900 text-xs font-semibold text-white" aria-hidden>
+            {clientInitials(clientName)}
+          </div>
+          <div className="min-w-0 flex-1">
+            <h3 className="truncate text-sm font-semibold text-zinc-900">{clientName}</h3>
+            <p className="truncate text-xs text-zinc-500">{projectName}</p>
+          </div>
+          <div className="shrink-0 text-right">
+            <p className="text-[11px] font-semibold uppercase tracking-wide text-zinc-500">{stageLabel}</p>
+            <p className="text-xs tabular-nums text-zinc-700">{openTasks === 0 ? "Onboarding done" : `${openTasks} open`}</p>
+          </div>
+          <span className="text-sm text-zinc-400" aria-hidden>{open ? "−" : "+"}</span>
+        </button>
+      </header>
+      {open ? (
+      <>
+      <div className="h-1 bg-zinc-100" aria-hidden>
+        <div className="h-full bg-zinc-900" style={{ width: `${progress.percent}%` }} />
+      </div>
+
+      <section>
+        <div className="flex items-center justify-between px-4 pb-1 pt-3">
+          <h4 className="text-[11px] font-semibold uppercase tracking-wide text-zinc-500">Pipeline</h4>
+          <span className="text-[11px] tabular-nums text-zinc-500">
+            {pipelineLists.reduce((sum, phase) => sum + [...phase.done].length, 0)} of{" "}
+            {pipelineLists.reduce((sum, phase) => sum + phase.tasks.length, 0)}
+          </span>
+        </div>
+        {pipelineLists.map((phase) => (
+          <div key={phase.id}>
+            <p className="px-4 pt-2 text-[10px] font-semibold uppercase tracking-wide text-zinc-400">{phase.label}</p>
+            <ul className="divide-y divide-zinc-100">
+              {phase.tasks.map((task) => {
+                const checked = phase.done.has(task.id);
+                return (
+                  <TaskCheck
+                    key={task.id}
+                    checked={checked}
+                    disabled={!opportunity}
+                    label={task.label}
+                    detail={phase.label}
+                    onToggle={() => {
+                      if (!opportunity) return;
+                      const next: Record<string, string[]> = {};
+                      for (const [key, value] of Object.entries(pipeline.checks)) next[key] = [...value];
+                      const current = new Set(next[phase.id] ?? []);
+                      if (checked) current.delete(task.id);
+                      else current.add(task.id);
+                      next[phase.id] = [...current];
+                      onPipeline(opportunity.id, next);
+                    }}
+                  />
+                );
+              })}
+            </ul>
+          </div>
+        ))}
+      </section>
+
+      <section className="border-t border-zinc-100">
+        <div className="flex items-center justify-between px-4 pb-1 pt-3">
+          <h4 className="text-[11px] font-semibold uppercase tracking-wide text-zinc-500">Onboarding</h4>
+          <span className="text-[11px] tabular-nums text-zinc-500">{progress.complete} of {progress.total}</span>
+        </div>
+        <ul className="divide-y divide-zinc-100">
+          {items.map((item) => {
+            const checked = item.state === "complete";
+            const skipped = item.state === "not_applicable";
+            return (
+              <TaskCheck
+                key={item.id}
+                checked={checked}
+                label={item.label}
+                detail={skipped ? "Skipped" : item.required ? "Required" : "Optional"}
+                hasNotes={Boolean(item.notes?.trim())}
+                noteLabel={item.notes?.trim() ? `Notes for ${item.label}` : `Add notes for ${item.label}`}
+                onNote={() => onOpenNote(id, item)}
+                onToggle={() => onOnboarding(id, item.id, checked || skipped ? "not_requested" : "complete")}
+                trailing={
+                  !item.required && !checked && !skipped ? (
+                    <button
+                      type="button"
+                      className="shrink-0 text-[11px] font-medium text-zinc-500 hover:text-zinc-900"
+                      onClick={() => onOnboarding(id, item.id, "not_applicable")}
+                    >
+                      Skip
+                    </button>
+                  ) : null
+                }
+              />
+            );
+          })}
+        </ul>
+      </section>
+
+      <section className="border-t border-zinc-100">
+        <div className="flex items-center justify-between gap-3 px-4 pb-1 pt-3">
+          <h4 className="text-[11px] font-semibold uppercase tracking-wide text-zinc-500">Delivery</h4>
+          <span className="flex gap-3">
+            <button type="button" className="text-[11px] font-medium text-zinc-500 hover:text-zinc-900" onClick={() => onStage(id, "on_hold")}>
+              Hold
+            </button>
+            <button type="button" className="text-[11px] font-medium text-zinc-500 hover:text-red-700" onClick={() => onStage(id, "cancelled")}>
+              Cancel
+            </button>
+          </span>
+        </div>
+        {DELIVERY_GROUPS.map((group) => (
+          <div key={group.title}>
+            <p className="px-4 pt-2 text-[10px] font-semibold uppercase tracking-wide text-zinc-400">{group.title}</p>
+            <ul className="divide-y divide-zinc-100">
+              {group.stages.map((value) => {
+                const index = path.indexOf(value);
+                const checked = place >= 0 && index <= place;
+                return (
+                  <TaskCheck
+                    key={value}
+                    checked={checked}
+                    label={PROJECT_STAGE_LABELS[value]}
+                    detail={stage === value ? "Current" : checked ? "Done" : "Upcoming"}
+                    onToggle={() => toggleDelivery(value)}
+                  />
+                );
+              })}
+            </ul>
+          </div>
+        ))}
+      </section>
+
+      <section className="border-t border-zinc-100">
+        <div className="flex items-center justify-between px-4 pb-1 pt-3">
+          <h4 className="text-[11px] font-semibold uppercase tracking-wide text-zinc-500">Revisions</h4>
+          <span className="text-[11px] tabular-nums text-zinc-500">{meter.remaining} of {meter.allowance} left</span>
+        </div>
+        {rounds.length === 0 ? (
+          <p className="px-4 py-2 text-sm text-zinc-500">No revision requests yet.</p>
+        ) : (
+          <ul className="divide-y divide-zinc-100">
+            {rounds.map((round) => {
+              const checked = round.state === "accepted" || round.state === "in_progress" || round.state === "delivered" || round.state === "closed";
+              const canAccept = round.state === "submitted" || round.state === "clarification_needed";
+              return (
+                <TaskCheck
+                  key={round.id}
+                  checked={checked}
+                  disabled={!canAccept}
+                  label={round.title}
+                  detail={`${round.kind} · ${round.state.replaceAll("_", " ")}`}
+                  onToggle={() => onAcceptRevision(round.id)}
+                />
+              );
+            })}
+          </ul>
+        )}
+        {openRounds.length > 0 ? (
+          <p className="px-4 pb-1 text-[11px] text-zinc-500">{openRounds.length} waiting. Check one to accept the round.</p>
+        ) : null}
+        <form
+          className="flex gap-2 px-4 py-3"
+          onSubmit={(event) => {
+            event.preventDefault();
+            const title = String(new FormData(event.currentTarget).get("title") ?? "").trim();
+            if (!title) return;
+            onRevision(id, title);
+            event.currentTarget.reset();
+          }}
+        >
+          <input name="title" required className="field" placeholder="What should be reviewed?" aria-label="Revision request" />
+          <button className="btn shrink-0 text-xs" type="submit">Add</button>
+        </form>
+      </section>
+      </>
+      ) : null}
+    </article>
+  );
+}
+
+function ProjectStatus({ project }: { project: Record<string, unknown> }) {
+  const items = (project.onboarding_items as OnboardingItem[]) ?? [];
+  const progress = onboardingPercent(items);
+  const meter = revisionMeter(Number(project.rounds_used ?? 0), Number(project.revision_allowance ?? 3));
+  const stage = String(project.stage);
+  const current = jobProgressIndex(stage);
+  const width = current === null ? 0 : Math.round(((current + 1) / JOB_PROGRESS_STEPS.length) * 100);
+  const client = project.clients as ProjectClient | null;
+  const name = client?.company_name?.trim() || client?.display_name?.trim() || String(project.name);
+  return (
+    <div className="grid gap-4 px-4 py-4 lg:grid-cols-[9rem_1fr_9rem]">
+      <div className="flex items-center gap-3">
+        <span
+          className="grid h-14 w-14 shrink-0 place-items-center rounded-full"
+          style={{ background: `conic-gradient(#18181b ${progress.percent}%, #e4e4e7 0)` }}
+          aria-hidden
+        >
+          <span className="grid h-10 w-10 place-items-center rounded-full bg-white text-[11px] font-semibold text-zinc-900">
+            {progress.percent}%
+          </span>
+        </span>
+        <span>
+          <span className="block text-[11px] font-semibold uppercase tracking-wide text-zinc-500">Onboarding</span>
+          <span className="block text-sm font-semibold text-zinc-900">{progress.complete} of {progress.total}</span>
+        </span>
+      </div>
+      <div>
+        <div className="flex items-center justify-between gap-3">
+          <p className="truncate text-sm font-semibold text-zinc-900">{name}</p>
+          <p className="shrink-0 text-[11px] font-semibold uppercase tracking-wide text-zinc-500">
+            {PROJECT_STAGE_LABELS[stage as ProjectStage] ?? stage}
+          </p>
+        </div>
+        <div className="mt-2 h-2 overflow-hidden rounded-full bg-zinc-100" aria-hidden>
+          <div className="h-full bg-zinc-900" style={{ width: `${width}%` }} />
+        </div>
+        <ol className="mt-2 grid grid-cols-3 gap-1 sm:grid-cols-6" aria-label="Job progress">
+          {JOB_PROGRESS_STEPS.map((step, index) => (
+            <li
+              key={step.id}
+              className={`truncate text-[10px] font-semibold uppercase tracking-wide ${
+                current !== null && index <= current ? "text-zinc-900" : "text-zinc-400"
+              }`}
+            >
+              {step.en}
+            </li>
+          ))}
+        </ol>
+      </div>
+      <div>
+        <div className="flex items-center justify-between">
+          <span className="text-[11px] font-semibold uppercase tracking-wide text-zinc-500">Revisions</span>
+          <span className="text-sm font-semibold tabular-nums text-zinc-900">{meter.remaining}/{meter.allowance}</span>
+        </div>
+        <div className="mt-2 flex gap-1" aria-hidden>
+          {meter.segments.map((used, index) => (
+            <span key={index} className={`h-2 flex-1 rounded-full ${used ? "bg-zinc-900" : "bg-zinc-200"}`} />
+          ))}
+        </div>
+        <p className="mt-1 text-[11px] text-zinc-500">{meter.detail}</p>
+      </div>
+    </div>
+  );
+}
+
+const PIPELINE_BAR = ["bg-sky-400", "bg-violet-400", "bg-amber-400", "bg-blue-500", "bg-orange-400", "bg-emerald-500", "bg-zinc-400"];
+
+function PipelineOverview({
+  opportunities,
+  projects,
+}: {
+  opportunities: Opportunity[];
+  projects: Array<Record<string, unknown>>;
+}) {
+  const live = opportunities.filter((row) => !row.archived_at);
+  const columnCounts = PIPELINE_COLUMNS.map((column) => ({
+    ...column,
+    count: live.filter((row) => columnForStage(row.stage) === column.id).length,
+  }));
+  const total = live.length;
+  const stepCounts = JOB_PROGRESS_STEPS.map(() => 0);
+  let newest = 0;
+  let lost = 0;
+  const delivery = projects
+    .map((project) => String(project.stage))
+    .filter((stage) => {
+      const index = jobProgressIndex(stage);
+      return index !== null && index >= 4;
+    })
+    .sort((left, right) => (jobProgressIndex(right) ?? 0) - (jobProgressIndex(left) ?? 0));
+  for (const row of live) {
+    if (row.stage === "closed_lost") {
+      lost += 1;
+      continue;
+    }
+    if (row.stage === "new_lead") {
+      newest += 1;
+      continue;
+    }
+    const advanced = row.stage === "accepted_pending" || row.stage === "closed_won" ? delivery.shift() : undefined;
+    const index = jobProgressIndex(advanced || row.stage);
+    if (index === null) newest += 1;
+    else stepCounts[index] += 1;
+  }
+  return (
+    <section className="overflow-hidden rounded-2xl border border-zinc-200 bg-white">
+      <div className="flex items-end justify-between gap-3 px-4 pt-4">
+        <div>
+          <p className="text-[11px] font-semibold uppercase tracking-[0.14em] text-zinc-500">All jobs</p>
+          <p className="mt-1 text-2xl font-bold leading-none tabular-nums text-zinc-900">{total}</p>
+        </div>
+        <p className="text-[11px] text-zinc-500">
+          {newest} in New · {lost} lost
+        </p>
+      </div>
+      <div className="mt-3 flex h-2 overflow-hidden bg-zinc-100" aria-hidden>
+        {columnCounts.map((column, index) => (
+          <div
+            key={column.id}
+            className={PIPELINE_BAR[index] ?? "bg-zinc-300"}
+            style={{ width: total > 0 ? `${(column.count / total) * 100}%` : "0%" }}
+          />
+        ))}
+      </div>
+      <div className="grid grid-cols-2 gap-3 px-4 py-3 sm:grid-cols-4 lg:grid-cols-7">
+        {columnCounts.map((column, index) => (
+          <div key={column.id}>
+            <p className="flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-wide text-zinc-500">
+              <span className={`h-2 w-2 rounded-full ${PIPELINE_BAR[index] ?? "bg-zinc-300"}`} />
+              {column.label}
+            </p>
+            <p className="mt-1 text-lg font-semibold tabular-nums leading-none text-zinc-900">{column.count}</p>
+          </div>
+        ))}
+      </div>
+      <ol className="grid grid-cols-3 gap-2 border-t border-zinc-100 px-4 py-3 sm:grid-cols-6" aria-label="All jobs by progress">
+        {JOB_PROGRESS_STEPS.map((step, index) => (
+          <li key={step.id}>
+            <p className="text-[10px] font-semibold uppercase tracking-wide text-zinc-400">{step.en}</p>
+            <p className="text-sm font-semibold tabular-nums text-zinc-900">{stepCounts[index]}</p>
+          </li>
+        ))}
+      </ol>
+    </section>
+  );
+}
+
 function ProjectList({
   projects,
+  opportunities,
+  pipelinePhases,
   onStage,
   onOnboarding,
   onNote,
   onRevision,
   onAcceptRevision,
-  onInvite,
+  onPipeline,
 }: {
   projects: Array<Record<string, unknown>>;
+  opportunities: Opportunity[];
+  pipelinePhases: Array<{ id: string; label: string; tasks: PipelineTask[] }>;
   onStage: (id: string, stage: string) => void;
   onOnboarding: (projectId: string, itemId: string, state: string) => void;
   onNote: (projectId: string, itemId: string, notes: string) => Promise<boolean>;
   onRevision: (projectId: string, title: string) => void;
   onAcceptRevision: (id: string) => void;
-  onInvite: (projectId: string, email: string) => void;
+  onPipeline: (opportunityId: string, checks: Record<string, string[]>) => void;
 }) {
-  const [activeId, setActiveId] = useState<string | null>(null);
-  const [step, setStep] = useState<ProjectStep>("onboarding");
+  const [noteProjectId, setNoteProjectId] = useState<string | null>(null);
   const [noteTarget, setNoteTarget] = useState<OnboardingItem | null>(null);
   const [notePages, setNotePages] = useState<string[]>([""]);
   const [notePage, setNotePage] = useState(0);
@@ -955,46 +786,6 @@ function ProjectList({
   if (projects.length === 0) {
     return <p className="text-sm text-zinc-500">No projects yet. Accept a quote to open one.</p>;
   }
-  const current = projects.find((project) => String(project.id) === activeId) ?? projects[0];
-  const id = String(current.id);
-  const items = (current.onboarding_items as OnboardingItem[]) ?? [];
-  const rounds = (current.revision_rounds as RevisionRound[]) ?? [];
-  const progress = onboardingPercent(items);
-  const meter = revisionMeter(Number(current.rounds_used ?? 0), Number(current.revision_allowance ?? 3));
-  const stage = String(current.stage) as ProjectStage;
-  const stageLabel = PROJECT_STAGE_LABELS[stage] ?? String(current.stage);
-  const nextItem = items.find((item) => item.required && item.state !== "complete" && item.state !== "not_applicable");
-  const waitingRounds = rounds.filter((round) => round.state === "submitted" || round.state === "clarification_needed");
-  const client = current.clients as ProjectClient | null;
-  const companyName = client?.company_name?.trim() ?? "";
-  const personName = client?.display_name?.trim() ?? "";
-  const clientName = companyName || personName || "Client";
-  const contactName = companyName && personName && companyName !== personName ? personName : "";
-  const projectName = String(current.name);
-  const clientEmail = client?.email?.trim() ?? "";
-  const clientPhone = client?.phone?.trim() ?? "";
-  const clientSite = client?.website?.trim() ?? "";
-  const nextStepTab: ProjectStep = nextItem ? "onboarding" : waitingRounds.length > 0 ? "revisions" : "delivery";
-  const nextStep = nextItem
-    ? `Mark “${nextItem.label}” done`
-    : waitingRounds.length > 0
-      ? "Accept or answer the open revision"
-      : `Move delivery from ${stageLabel}`;
-  const deliveryIndex = DELIVERY_GROUPS.findIndex((group) => group.stages.includes(stage));
-  const offPath = stage === "on_hold" || stage === "cancelled";
-  const deliveryPath = DELIVERY_GROUPS.flatMap((group) => group.stages);
-  const deliveryPlace = deliveryPath.indexOf(stage);
-  const deliveryPercent = offPath || deliveryPlace < 0 ? 0 : Math.round(((deliveryPlace + 1) / deliveryPath.length) * 100);
-  const revisionPercent = meter.allowance === 0 ? 100 : Math.round((Math.min(meter.used, meter.allowance) / meter.allowance) * 100);
-  const clientBits = [clientEmail, clientPhone, clientSite].filter(Boolean);
-  const clientPercent = Math.round((clientBits.length / 3) * 100);
-  const clientDetail = clientBits.length === 0 ? "No contact details" : clientBits.length === 3 ? "Contact complete" : clientBits.join(" · ");
-  const workflowBars: Array<{ id: ProjectStep; label: string; percent: number; detail: string }> = [
-    { id: "onboarding", label: "Onboarding", percent: progress.percent, detail: `${progress.complete} of ${progress.total} required` },
-    { id: "delivery", label: "Delivery", percent: deliveryPercent, detail: stageLabel },
-    { id: "revisions", label: "Revisions", percent: revisionPercent, detail: `${meter.used} of ${meter.allowance} used` },
-    { id: "client", label: "Client", percent: clientPercent, detail: clientDetail },
-  ];
   const pageText = notePages[notePage] ?? "";
 
   function writeNotePage(value: string) {
@@ -1035,312 +826,31 @@ function ProjectList({
 
   return (
     <div className="space-y-4">
-      {projects.length > 1 ? (
-        <div className="flex flex-wrap gap-2" role="tablist" aria-label="Projects">
-          {projects.map((project) => {
-            const projectId = String(project.id);
-            const selected = projectId === id;
-            return (
-              <button
-                key={projectId}
-                type="button"
-                role="tab"
-                aria-selected={selected}
-                className={`rounded-full border px-3 py-1 text-xs ${selected ? "border-zinc-900 bg-zinc-900 text-white" : "border-zinc-200 text-zinc-600"}`}
-                onClick={() => setActiveId(projectId)}
-              >
-                {String(project.name)}
-              </button>
-            );
-          })}
-        </div>
-      ) : null}
-
-      <section className="rounded-xl border border-zinc-200 p-4">
-        <div className="flex flex-wrap items-start justify-between gap-4">
-          <div className="flex min-w-0 items-start gap-3">
-            <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-full bg-zinc-900 text-sm font-semibold text-white" aria-hidden>
-              {clientInitials(clientName)}
-            </div>
-            <div className="min-w-0">
-              <p className="text-[11px] font-semibold uppercase tracking-wide text-zinc-500">Client</p>
-              <h3 className="truncate text-base font-semibold text-zinc-900">{clientName}</h3>
-              <p className="truncate text-sm text-zinc-500">{contactName ? `${contactName} · ${projectName}` : projectName}</p>
-              <div className="mt-2 flex flex-wrap gap-2">
-                {clientEmail ? (
-                  <a className="rounded-full bg-zinc-100 px-2.5 py-1 text-xs text-zinc-800 hover:bg-zinc-200" href={`mailto:${clientEmail}`}>
-                    {clientEmail}
-                  </a>
-                ) : (
-                  <span className="rounded-full bg-zinc-50 px-2.5 py-1 text-xs text-zinc-400">No email</span>
-                )}
-                {clientPhone ? (
-                  <a className="rounded-full bg-zinc-100 px-2.5 py-1 text-xs text-zinc-800 hover:bg-zinc-200" href={`tel:${clientPhone}`}>
-                    {clientPhone}
-                  </a>
-                ) : (
-                  <span className="rounded-full bg-zinc-50 px-2.5 py-1 text-xs text-zinc-400">No phone</span>
-                )}
-                {clientSite ? (
-                  <a className="rounded-full bg-zinc-100 px-2.5 py-1 text-xs text-zinc-800 hover:bg-zinc-200" href={clientWebsite(clientSite)} target="_blank" rel="noreferrer">
-                    {clientSite.replace(/^https?:\/\//i, "")}
-                  </a>
-                ) : (
-                  <span className="rounded-full bg-zinc-50 px-2.5 py-1 text-xs text-zinc-400">No website</span>
-                )}
-              </div>
-            </div>
-          </div>
-          <button
-            type="button"
-            className="max-w-56 rounded-lg bg-zinc-50 px-3 py-2 text-left hover:bg-zinc-100"
-            onClick={() => setStep(nextStepTab)}
-          >
-            <span className="text-[11px] font-semibold uppercase tracking-wide text-zinc-500">Next step</span>
-            <span className="mt-1 block text-xs font-medium text-zinc-900">{nextStep}</span>
-          </button>
-        </div>
-
-        <div className="mt-4 grid gap-2 sm:grid-cols-3">
-          <button
-            type="button"
-            aria-pressed={step === "onboarding"}
-            className={`rounded-lg border p-3 text-left ${step === "onboarding" ? "border-zinc-900 bg-white" : "border-transparent bg-zinc-50 hover:bg-zinc-100"}`}
-            onClick={() => setStep("onboarding")}
-          >
-            <span className="flex items-center gap-3">
-              <span
-                className="grid h-12 w-12 shrink-0 place-items-center rounded-full"
-                style={{ background: `conic-gradient(#18181b ${progress.percent}%, #e4e4e7 0)` }}
-                aria-hidden
-              >
-                <span className="grid h-9 w-9 place-items-center rounded-full bg-white text-[11px] font-semibold text-zinc-900">
-                  {progress.percent}%
-                </span>
-              </span>
-              <span>
-                <span className="block text-[11px] font-semibold uppercase tracking-wide text-zinc-500">Onboarding</span>
-                <span className="block text-sm font-semibold text-zinc-900">{progress.complete} of {progress.total} required</span>
-                <span className="block text-[11px] text-zinc-500">{progress.total - progress.complete} still open</span>
-              </span>
-            </span>
-          </button>
-
-          <button
-            type="button"
-            aria-pressed={step === "revisions"}
-            className={`rounded-lg border p-3 text-left ${step === "revisions" ? "border-zinc-900 bg-white" : "border-transparent bg-zinc-50 hover:bg-zinc-100"}`}
-            onClick={() => setStep("revisions")}
-          >
-            <span className="block text-[11px] font-semibold uppercase tracking-wide text-zinc-500">Revisions</span>
-            <span className="mt-2 flex gap-1" aria-hidden>
-              {meter.segments.map((used, index) => (
-                <span key={index} className={`h-2 flex-1 rounded-full ${used ? "bg-zinc-900" : "bg-zinc-200"}`} />
-              ))}
-            </span>
-            <span className="mt-2 block text-sm font-semibold text-zinc-900">{meter.remaining} of {meter.allowance} left</span>
-            <span className="block text-[11px] text-zinc-500">
-              {waitingRounds.length > 0 ? `${waitingRounds.length} waiting on you` : meter.detail}
-            </span>
-          </button>
-
-          <button
-            type="button"
-            aria-pressed={step === "delivery"}
-            className={`rounded-lg border p-3 text-left ${step === "delivery" ? "border-zinc-900 bg-white" : "border-transparent bg-zinc-50 hover:bg-zinc-100"}`}
-            onClick={() => setStep("delivery")}
-          >
-            <span className="block text-[11px] font-semibold uppercase tracking-wide text-zinc-500">Delivery</span>
-            {offPath ? (
-              <span className="mt-2 block text-sm font-semibold text-zinc-900">{stageLabel}</span>
-            ) : (
-              <span className="mt-2 flex items-center" aria-hidden>
-                {DELIVERY_GROUPS.map((group, index) => {
-                  const passed = deliveryIndex > index;
-                  const active = deliveryIndex === index;
-                  return (
-                    <span key={group.title} className="flex min-w-0 flex-1 items-center">
-                      <span className={`h-2.5 w-2.5 shrink-0 rounded-full ${active ? "bg-zinc-900 ring-4 ring-zinc-300" : passed ? "bg-zinc-900" : "bg-zinc-300"}`} />
-                      {index < DELIVERY_GROUPS.length - 1 ? (
-                        <span className={`mx-1 h-0.5 flex-1 ${passed ? "bg-zinc-900" : "bg-zinc-200"}`} />
-                      ) : null}
-                    </span>
-                  );
-                })}
-              </span>
-            )}
-            <span className="mt-2 flex justify-between text-[10px] uppercase tracking-wide text-zinc-400" aria-hidden>
-              {offPath ? <span>Outside the main path</span> : DELIVERY_GROUPS.map((group) => <span key={group.title}>{group.title}</span>)}
-            </span>
-            <span className="mt-1 block text-sm font-semibold text-zinc-900">{stageLabel}</span>
-          </button>
-        </div>
+      <PipelineOverview opportunities={opportunities} projects={projects} />
+      <section className="divide-y divide-zinc-100 overflow-hidden rounded-2xl border border-zinc-200 bg-white">
+        {projects.map((project) => (
+          <ProjectStatus key={String(project.id)} project={project} />
+        ))}
       </section>
-
-      <div className="grid grid-cols-2 gap-2 sm:grid-cols-4" role="tablist" aria-label="Project workflow">
-        {workflowBars.map((bar) => {
-          const selected = step === bar.id;
-          return (
-            <button
-              key={bar.id}
-              type="button"
-              role="tab"
-              aria-selected={selected}
-              className={`rounded-lg border px-3 py-2 text-left ${selected ? "border-zinc-900 bg-white" : "border-zinc-200 bg-zinc-50 hover:bg-white"}`}
-              onClick={() => setStep(bar.id)}
-            >
-              <span className="flex items-center justify-between gap-2">
-                <span className="text-[11px] font-semibold uppercase tracking-wide text-zinc-500">{bar.label}</span>
-                <span className="text-[11px] font-semibold tabular-nums text-zinc-900">{bar.percent}%</span>
-              </span>
-              <span className="mt-2 block h-2 overflow-hidden rounded-full bg-zinc-200" aria-hidden>
-                <span className="block h-full rounded-full bg-zinc-900" style={{ width: `${bar.percent}%` }} />
-              </span>
-              <span className="mt-1.5 block truncate text-[11px] text-zinc-600">{bar.detail}</span>
-            </button>
-          );
-        })}
-      </div>
-
-      {step === "onboarding" ? (
-        <ul className="space-y-2">
-          {items.map((item) => {
-            const done = item.state === "complete" || item.state === "not_applicable";
-            const markedDone = item.state === "complete";
-            const hasNotes = Boolean(item.notes?.trim());
-            return (
-              <li
-                key={item.id}
-                className={`flex items-center justify-between gap-3 rounded-lg border px-3 py-2 text-sm ${
-                  markedDone ? "border-red-200 bg-red-500/10" : "border-zinc-200"
-                }`}
-              >
-                <button
-                  type="button"
-                  className="min-w-0 flex-1 rounded-md text-left hover:bg-amber-50"
-                  aria-label={hasNotes ? `Notes for ${item.label}` : `Add notes for ${item.label}`}
-                  onClick={() => {
-                    setNoteTarget(item);
-                    setNotePages(splitNotePages(item.notes ?? ""));
-                    setNotePage(0);
-                  }}
-                >
-                  <span className="flex items-center gap-2">
-                    {hasNotes ? <NoteIcon /> : null}
-                    <span className={`block ${done ? "text-zinc-400 line-through" : "text-zinc-900"}`}>{item.label}</span>
-                  </span>
-                  <span className="text-[11px] text-zinc-500">
-                    {item.required ? "Required" : "Optional"}
-                    {item.state === "not_applicable" ? " · Not needed" : item.state === "in_progress" ? " · In progress" : ""}
-                  </span>
-                </button>
-                <span className="flex shrink-0 gap-2">
-                  {!item.required && item.state !== "not_applicable" && item.state !== "complete" ? (
-                    <button type="button" className="btn-outline text-xs" aria-label={`Skip ${item.label}`} onClick={() => onOnboarding(id, item.id, "not_applicable")}>
-                      Skip
-                    </button>
-                  ) : null}
-                  <button
-                    type="button"
-                    className="btn text-xs"
-                    aria-label={item.state === "complete" ? `Undo ${item.label}` : `Mark ${item.label} done`}
-                    onClick={() => onOnboarding(id, item.id, item.state === "complete" ? "not_requested" : "complete")}
-                  >
-                    {item.state === "complete" ? "Undo" : "Done"}
-                  </button>
-                </span>
-              </li>
-            );
-          })}
-        </ul>
-      ) : null}
-
-      {step === "delivery" ? (
-        <div className="space-y-4">
-          {DELIVERY_GROUPS.map((group) => (
-            <div key={group.title}>
-              <p className="text-[11px] font-semibold uppercase tracking-wide text-zinc-500">{group.title}</p>
-              <div className="mt-2 flex flex-wrap gap-2">
-                {group.stages.map((value) => {
-                  const selected = stage === value;
-                  return (
-                    <button
-                      key={value}
-                      type="button"
-                      aria-pressed={selected}
-                      className={`rounded-full border px-3 py-1.5 text-xs ${selected ? "border-zinc-900 bg-zinc-900 text-white" : "border-zinc-200 text-zinc-700"}`}
-                      onClick={() => onStage(id, value)}
-                    >
-                      {PROJECT_STAGE_LABELS[value]}
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-          ))}
-          <div className="flex gap-2">
-            <button type="button" className="btn-outline text-xs" onClick={() => onStage(id, "on_hold")}>Put on hold</button>
-            <button type="button" className="btn-outline text-xs" onClick={() => onStage(id, "cancelled")}>Cancel project</button>
-          </div>
-        </div>
-      ) : null}
-
-      {step === "revisions" ? (
-        <div className="space-y-3">
-          <p className="text-sm text-zinc-600">{meter.label}. {meter.detail}. Filing a request does not use a round. Accepting an included round uses one.</p>
-          {rounds.length === 0 ? (
-            <p className="text-sm text-zinc-500">No revision requests yet.</p>
-          ) : (
-            <ul className="space-y-2">
-              {rounds.map((round) => (
-                <li key={round.id} className="flex items-center justify-between gap-3 rounded-lg border border-zinc-200 px-3 py-2 text-sm">
-                  <span>
-                    <span className="block text-zinc-900">{round.title}</span>
-                    <span className="text-[11px] text-zinc-500">{round.kind} · {round.state.replaceAll("_", " ")}</span>
-                  </span>
-                  {round.state === "submitted" || round.state === "clarification_needed" ? (
-                    <button type="button" className="btn text-xs" onClick={() => onAcceptRevision(round.id)}>
-                      Accept round
-                    </button>
-                  ) : null}
-                </li>
-              ))}
-            </ul>
-          )}
-          <form
-            className="flex gap-2"
-            onSubmit={(event) => {
-              event.preventDefault();
-              const title = String(new FormData(event.currentTarget).get("title") ?? "").trim();
-              if (!title) return;
-              onRevision(id, title);
-              event.currentTarget.reset();
-            }}
-          >
-            <input name="title" required className="field" placeholder="What should be reviewed?" aria-label="Revision request" />
-            <button className="btn shrink-0 text-xs" type="submit">File request</button>
-          </form>
-        </div>
-      ) : null}
-
-      {step === "client" ? (
-        <form
-          className="max-w-md space-y-3"
-          onSubmit={(event) => {
-            event.preventDefault();
-            const email = String(new FormData(event.currentTarget).get("email") ?? "");
-            onInvite(id, email);
-            event.currentTarget.reset();
+      {projects.map((project) => (
+        <ProjectCard
+          key={String(project.id)}
+          project={project}
+          pipelinePhases={pipelinePhases}
+          opportunity={opportunityForProject(project, opportunities)}
+          onStage={onStage}
+          onOnboarding={onOnboarding}
+          onRevision={onRevision}
+          onAcceptRevision={onAcceptRevision}
+          onPipeline={onPipeline}
+          onOpenNote={(projectId, item) => {
+            setNoteProjectId(projectId);
+            setNoteTarget(item);
+            setNotePages(splitNotePages(item.notes ?? ""));
+            setNotePage(0);
           }}
-        >
-          <p className="text-sm text-zinc-600">Send a one-time link. The client sees this project only: stage, checklist, revisions, invoices, and files you mark for them.</p>
-          <label className="block text-xs font-medium text-zinc-600">
-            Client email
-            <input name="email" type="email" required className="field mt-1" placeholder="name@company.com" />
-          </label>
-          <button className="btn text-xs" type="submit">Send portal invite</button>
-        </form>
-      ) : null}
+        />
+      ))}
       {noteTarget
         ? createPortal(
             <div
@@ -1417,7 +927,7 @@ function ProjectList({
                       type="button"
                       className="btn text-xs"
                       onClick={async () => {
-                        const saved = await onNote(id, noteTarget.id, joinNotePages(notePages));
+                        const saved = await onNote(noteProjectId ?? "", noteTarget.id, joinNotePages(notePages));
                         if (saved) setNoteTarget(null);
                       }}
                     >
@@ -1442,61 +952,329 @@ function ProjectList({
   );
 }
 
+type WalletFocus = "all" | "outstanding" | "pipeline" | "collected";
+
+const WALLET_SLICES = [
+  {
+    id: "outstanding" as const,
+    label: "Outstanding",
+    detail: (count: number) => `${count} open invoice${count === 1 ? "" : "s"}`,
+    accent: "bg-amber-400",
+  },
+  {
+    id: "pipeline" as const,
+    label: "Quote pipeline",
+    detail: (count: number) => `${count} open deal${count === 1 ? "" : "s"}`,
+    accent: "bg-blue-500",
+  },
+  {
+    id: "collected" as const,
+    label: "Collected",
+    detail: () => "Succeeded payments",
+    accent: "bg-emerald-500",
+  },
+];
+
+function walletCents(
+  money: {
+    outstandingCents: number;
+    quotePipelineCents: number;
+    collectedCents: number;
+  },
+  id: WalletFocus
+) {
+  if (id === "outstanding") return money.outstandingCents;
+  if (id === "pipeline") return money.quotePipelineCents;
+  if (id === "collected") return money.collectedCents;
+  return money.outstandingCents + money.quotePipelineCents + money.collectedCents;
+}
+
+function WalletBoard({
+  money,
+  invoices,
+  onIssue,
+  onManual,
+  onUpdate,
+  onDelete,
+}: {
+  money: {
+    outstandingCents: number;
+    quotePipelineCents: number;
+    collectedCents: number;
+    quoteCount: number;
+    openInvoiceCount: number;
+  } | null;
+  invoices: Array<Record<string, unknown>>;
+  onIssue: (invoiceId: string) => void;
+  onManual: (body: Record<string, string>) => void;
+  onUpdate: (body: Record<string, string>) => Promise<boolean>;
+  onDelete: (invoiceId: string) => Promise<boolean>;
+}) {
+  const [focus, setFocus] = useState<WalletFocus>("all");
+  const figures = money ?? {
+    outstandingCents: 0,
+    quotePipelineCents: 0,
+    collectedCents: 0,
+    quoteCount: 0,
+    openInvoiceCount: 0,
+  };
+  const visible = invoices.filter((invoice) => {
+    const status = String(invoice.status);
+    if (focus === "outstanding") return status === "issued" || status === "partial" || status === "overdue";
+    if (focus === "collected") return status === "paid";
+    return true;
+  });
+  const toggle = (id: WalletFocus) => setFocus((current) => (current === id ? "all" : id));
+  const paidCount = invoices.filter((invoice) => invoice.status === "paid").length;
+
+  return (
+    <div className="space-y-6">
+      <section className="grid gap-3 sm:grid-cols-3">
+        {WALLET_SLICES.map((slice) => {
+          const count =
+            slice.id === "pipeline"
+              ? figures.quoteCount
+              : slice.id === "outstanding"
+                ? figures.openInvoiceCount
+                : paidCount;
+          const selected = focus === slice.id;
+          return (
+            <button
+              key={slice.id}
+              type="button"
+              aria-pressed={selected}
+              onClick={() => toggle(slice.id)}
+              className={`overflow-hidden rounded-xl border bg-white text-left shadow-sm transition ${
+                selected ? "border-zinc-900" : "border-zinc-200 hover:border-zinc-300"
+              }`}
+            >
+              <span className={`block h-1 ${slice.accent}`} />
+              <span className="block px-4 py-3">
+                <span className="block text-[11px] font-medium uppercase tracking-[0.12em] text-zinc-500">
+                  {slice.label}
+                </span>
+                <span className="mt-1 block text-2xl font-semibold tabular-nums text-zinc-900">
+                  {formatCents(walletCents(figures, slice.id))}
+                </span>
+                <span className="mt-1 block text-xs text-zinc-500">{slice.detail(count)}</span>
+              </span>
+            </button>
+          );
+        })}
+      </section>
+
+      <section className="space-y-3">
+        <div className="flex items-center justify-between gap-3">
+          <h3 className="text-sm font-semibold text-zinc-900">
+            {focus === "collected" ? "Collected invoices" : focus === "outstanding" ? "Open invoices" : "Invoices"}
+          </h3>
+          {focus !== "all" ? (
+            <button type="button" className="text-xs font-medium text-zinc-500 hover:text-zinc-900" onClick={() => setFocus("all")}>
+              Show all
+            </button>
+          ) : null}
+        </div>
+        {focus === "pipeline" ? (
+          <p className="rounded-xl border border-zinc-200 bg-white px-4 py-3 text-sm text-zinc-600">
+            {formatCents(figures.quotePipelineCents)} is in {figures.quoteCount} open deal{figures.quoteCount === 1 ? "" : "s"}. Those amounts are not invoices yet.
+          </p>
+        ) : null}
+        <PaymentList
+          invoices={visible}
+          onIssue={onIssue}
+          onManual={onManual}
+          onUpdate={onUpdate}
+          onDelete={onDelete}
+        />
+      </section>
+    </div>
+  );
+}
+
+const INVOICE_KINDS = ["deposit", "milestone", "final", "change"] as const;
+const INVOICE_STATUSES = ["draft", "issued", "partial", "paid", "overdue", "void"] as const;
+
 function PaymentList({
   invoices,
   onIssue,
   onManual,
+  onUpdate,
+  onDelete,
 }: {
   invoices: Array<Record<string, unknown>>;
   onIssue: (invoiceId: string) => void;
   onManual: (body: Record<string, string>) => void;
+  onUpdate: (body: Record<string, string>) => Promise<boolean>;
+  onDelete: (invoiceId: string) => Promise<boolean>;
 }) {
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [recordingId, setRecordingId] = useState<string | null>(null);
+  const [savingId, setSavingId] = useState<string | null>(null);
+
   if (invoices.length === 0) {
     return (
       <p className="text-sm text-zinc-500">
-        No CRM invoices yet. Card payments stay unverified until a Stripe webhook secret is configured. This screen never marks an invoice paid from the browser return.
+        No invoices yet. Card payments stay unverified until Stripe is configured.
       </p>
     );
   }
   return (
     <div className="space-y-3">
       <p className="text-sm text-zinc-500">
-        Card payments stay unverified until a Stripe webhook secret is configured. Recording a manual payment requires a method, date, reference, and note.
+        Card payments stay unverified until Stripe is configured. A manual payment needs a method, date, reference, and note.
       </p>
     <ul className="space-y-3">
-      {invoices.map((invoice) => (
-        <li key={String(invoice.id)} className="rounded-lg border border-zinc-200 bg-white p-4 text-sm">
-          <p className="font-medium">{String(invoice.document_number)} · {String(invoice.kind)} · {String(invoice.status)}</p>
-          <p>{formatCents(Number(invoice.total_cents), String(invoice.currency))}</p>
-          {invoice.status === "draft" ? (
-            <button type="button" className="btn mt-2 text-xs" onClick={() => onIssue(String(invoice.id))}>Issue</button>
-          ) : null}
-          {invoice.status !== "draft" && invoice.status !== "void" && invoice.status !== "paid" ? (
+      {invoices.map((invoice) => {
+        const id = String(invoice.id);
+        const number = String(invoice.document_number);
+        const status = String(invoice.status);
+        const cents = Number(invoice.total_cents);
+        const editing = editingId === id;
+        return (
+        <li key={id} className="rounded-xl border border-zinc-200 bg-white p-4 text-sm shadow-sm">
+          {editing ? (
             <form
-              className="mt-3 grid gap-2 md:grid-cols-2"
-              onSubmit={(event) => {
+              className="grid gap-2 sm:grid-cols-2"
+              onSubmit={async (event) => {
                 event.preventDefault();
                 const form = new FormData(event.currentTarget);
-                onManual({
-                  invoiceId: String(invoice.id),
+                setSavingId(id);
+                const saved = await onUpdate({
+                  invoiceId: id,
+                  documentNumber: String(form.get("documentNumber") ?? ""),
+                  kind: String(form.get("kind") ?? ""),
+                  status: String(form.get("status") ?? ""),
                   amount: String(form.get("amount") ?? ""),
-                  method: String(form.get("method") ?? ""),
-                  receivedOn: String(form.get("receivedOn") ?? ""),
-                  reference: String(form.get("reference") ?? ""),
-                  note: String(form.get("note") ?? ""),
+                  dueOn: String(form.get("dueOn") ?? ""),
                 });
+                setSavingId(null);
+                if (saved) setEditingId(null);
               }}
             >
-              <input name="amount" required className="field" placeholder="Amount" aria-label="Payment amount" />
-              <input name="method" required className="field" placeholder="Method" aria-label="Payment method" />
-              <input name="receivedOn" required type="date" className="field" aria-label="Payment date" />
-              <input name="reference" required className="field" placeholder="Reference" aria-label="Payment reference" />
-              <input name="note" required className="field md:col-span-2" placeholder="Verification note" aria-label="Verification note" />
-              <button className="btn text-xs" type="submit">Record manual payment</button>
+              <input
+                name="documentNumber"
+                required
+                defaultValue={number}
+                className="field"
+                aria-label="Invoice number"
+              />
+              <input
+                name="amount"
+                required
+                inputMode="decimal"
+                defaultValue={(Number(invoice.total_cents) / 100).toFixed(2)}
+                className="field"
+                aria-label="Invoice amount"
+              />
+              <select name="kind" defaultValue={String(invoice.kind)} className="field" aria-label="Invoice type">
+                {INVOICE_KINDS.map((kind) => (
+                  <option key={kind} value={kind}>{kind}</option>
+                ))}
+              </select>
+              <select name="status" defaultValue={String(invoice.status)} className="field" aria-label="Invoice status">
+                {INVOICE_STATUSES.map((status) => (
+                  <option key={status} value={status}>{status}</option>
+                ))}
+              </select>
+              <input
+                name="dueOn"
+                type="date"
+                defaultValue={invoice.due_on ? String(invoice.due_on) : ""}
+                className="field sm:col-span-2"
+                aria-label="Due date"
+              />
+              <div className="flex gap-2 sm:col-span-2">
+                <button className="btn text-xs" type="submit" disabled={savingId === id}>
+                  {savingId === id ? "Saving…" : "Save"}
+                </button>
+                <button
+                  className="btn-outline text-xs"
+                  type="button"
+                  onClick={() => setEditingId(null)}
+                >
+                  Cancel
+                </button>
+              </div>
             </form>
-          ) : null}
+          ) : (
+            <>
+              <div className="flex items-start justify-between gap-3">
+                <div className="min-w-0 flex-1">
+                  <p className="font-medium text-zinc-900">
+                    {number}
+                    <span className="font-normal text-zinc-500"> · {String(invoice.kind)} · {status}</span>
+                  </p>
+                  <p className="mt-1 text-lg font-semibold tabular-nums text-zinc-900">
+                    {formatCents(cents, String(invoice.currency))}
+                  </p>
+                </div>
+                <span className="flex shrink-0 items-center">
+                  <button
+                    type="button"
+                    aria-label={`Edit ${number}`}
+                    onClick={() => setEditingId(id)}
+                    className="inline-flex h-7 w-7 items-center justify-center rounded-md text-zinc-500 hover:bg-zinc-100 hover:text-zinc-900"
+                  >
+                    <AdminIcon name="pencil" size={14} />
+                  </button>
+                  <button
+                    type="button"
+                    aria-label={`Delete ${number}`}
+                    disabled={savingId === id}
+                    onClick={() => {
+                      if (!window.confirm(`Delete ${number}? This removes it from the wallet.`)) return;
+                      setSavingId(id);
+                      void onDelete(id).finally(() => setSavingId(null));
+                    }}
+                    className="inline-flex h-7 w-7 items-center justify-center rounded-md text-zinc-500 hover:bg-red-50 hover:text-red-600 disabled:opacity-60"
+                  >
+                    <AdminIcon name="trash" size={14} />
+                  </button>
+                </span>
+              </div>
+              {status === "draft" ? (
+                <button type="button" className="btn mt-3 text-xs" onClick={() => onIssue(id)}>Issue</button>
+              ) : null}
+              {status !== "draft" && status !== "void" && status !== "paid" ? (
+                recordingId === id ? (
+                <form
+                  className="mt-3 grid gap-2 rounded-lg bg-white/80 p-3 md:grid-cols-2"
+                  onSubmit={(event) => {
+                    event.preventDefault();
+                    const form = new FormData(event.currentTarget);
+                    onManual({
+                      invoiceId: id,
+                      amount: String(form.get("amount") ?? ""),
+                      method: String(form.get("method") ?? ""),
+                      receivedOn: String(form.get("receivedOn") ?? ""),
+                      reference: String(form.get("reference") ?? ""),
+                      note: String(form.get("note") ?? ""),
+                    });
+                  }}
+                >
+                  <input name="amount" required className="field" placeholder="Amount" aria-label="Payment amount" />
+                  <input name="method" required className="field" placeholder="Zelle, Cash App, PayPal, Venmo, or other" aria-label="Payment method" />
+                  <input name="receivedOn" required type="date" className="field" aria-label="Payment date" />
+                  <input name="reference" required className="field" placeholder="Reference" aria-label="Payment reference" />
+                  <input name="note" required className="field md:col-span-2" placeholder="Verification note" aria-label="Verification note" />
+                  <div className="flex gap-2 md:col-span-2">
+                    <button className="btn text-xs" type="submit">Record manual payment</button>
+                    <button className="btn-outline text-xs" type="button" onClick={() => setRecordingId(null)}>
+                      Close
+                    </button>
+                  </div>
+                </form>
+                ) : (
+                  <button type="button" className="btn mt-3 text-xs" onClick={() => setRecordingId(id)}>
+                    Record payment
+                  </button>
+                )
+              ) : null}
+            </>
+          )}
         </li>
-      ))}
+        );
+      })}
     </ul>
     </div>
   );
@@ -1504,78 +1282,175 @@ function PaymentList({
 
 function TaskList({
   tasks,
-  onComplete,
+  onCreate,
+  onUpdate,
+  onDelete,
+  onDone,
 }: {
   tasks: Array<Record<string, unknown>>;
-  onComplete: (id: string) => void;
+  onCreate: (body: string, dueOn: string) => Promise<boolean>;
+  onUpdate: (id: string, body: string, dueOn: string) => Promise<boolean>;
+  onDelete: (id: string) => Promise<boolean>;
+  onDone: (id: string, done: boolean) => Promise<boolean>;
 }) {
-  const open = tasks.filter((task) => !task.completed_at);
-  if (open.length === 0) return <p className="text-sm text-zinc-500">No open tasks.</p>;
+  const [draft, setDraft] = useState("");
+  const [due, setDue] = useState("");
+  const [editing, setEditing] = useState<string | null>(null);
+  const [editBody, setEditBody] = useState("");
+  const [editDue, setEditDue] = useState("");
+  const today = new Date().toISOString().slice(0, 10);
+  const done = tasks.filter((task) => task.completed_at).length;
+  const overdue = tasks.filter((task) => !task.completed_at && task.due_on && String(task.due_on) < today).length;
+  const open = tasks.length - done;
+  const scheduled = Math.max(0, open - overdue);
+  const bars = [
+    { label: "Open", count: scheduled, className: "bg-sky-500" },
+    { label: "Overdue", count: overdue, className: "bg-rose-500" },
+    { label: "Done", count: done, className: "bg-emerald-500" },
+  ];
+  const tallest = Math.max(...bars.map((bar) => bar.count), 1);
+
   return (
-    <ul className="space-y-2">
-      {open.map((task) => (
-        <li key={String(task.id)} className="flex items-center justify-between rounded-lg border border-zinc-200 bg-white p-3 text-sm">
-          <span>
-            {String(task.body)}
-            {task.due_on ? <span className="text-zinc-500"> · due {String(task.due_on)}</span> : null}
-          </span>
-          <button type="button" className="btn-outline text-xs" onClick={() => onComplete(String(task.id))}>
-            Complete
-          </button>
-        </li>
-      ))}
-    </ul>
+    <div className="space-y-4">
+      <section className="overflow-hidden rounded-2xl border border-zinc-200 bg-white">
+        <div className="flex items-end justify-between gap-3 px-4 pt-4">
+          <div>
+            <p className="text-[11px] font-semibold uppercase tracking-[0.14em] text-zinc-500">Tasks</p>
+            <p className="mt-1 text-2xl font-bold leading-none tabular-nums text-zinc-900">{tasks.length}</p>
+          </div>
+          <p className="text-[11px] text-zinc-500">{open} open · {done} done</p>
+        </div>
+        <div className="mt-4 flex h-24 items-end gap-3 px-4" aria-hidden>
+          {bars.map((bar) => (
+            <div key={bar.label} className="flex h-full flex-1 flex-col justify-end">
+              <div
+                className={`w-full rounded-t ${bar.className}`}
+                style={{ height: `${Math.max(bar.count > 0 ? 8 : 0, Math.round((bar.count / tallest) * 100))}%` }}
+              />
+            </div>
+          ))}
+        </div>
+        <div className="mt-3 flex h-2 overflow-hidden bg-zinc-100" aria-hidden>
+          {bars.map((bar) => (
+            <div
+              key={bar.label}
+              className={bar.className}
+              style={{ width: tasks.length > 0 ? `${(bar.count / tasks.length) * 100}%` : "0%" }}
+            />
+          ))}
+        </div>
+        <div className="grid grid-cols-3 gap-3 px-4 py-3">
+          {bars.map((bar) => (
+            <div key={bar.label}>
+              <p className="flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-wide text-zinc-500">
+                <span className={`h-2 w-2 rounded-full ${bar.className}`} />
+                {bar.label}
+              </p>
+              <p className="mt-1 text-lg font-semibold tabular-nums leading-none text-zinc-900">{bar.count}</p>
+            </div>
+          ))}
+        </div>
+      </section>
+
+      <form
+        className="flex flex-wrap items-center gap-2"
+        onSubmit={(event) => {
+          event.preventDefault();
+          const text = draft.trim();
+          if (!text) return;
+          void onCreate(text, due).then((ok) => {
+            if (!ok) return;
+            setDraft("");
+            setDue("");
+          });
+        }}
+      >
+        <input
+          value={draft}
+          onChange={(event) => setDraft(event.target.value)}
+          className="field min-w-0 flex-1"
+          placeholder="New task"
+          aria-label="New task"
+          required
+        />
+        <input value={due} onChange={(event) => setDue(event.target.value)} type="date" className="field w-40" aria-label="Due date" />
+        <button type="submit" className="btn shrink-0 text-xs">Add</button>
+      </form>
+
+      {tasks.length === 0 ? <p className="text-sm text-zinc-500">No tasks yet.</p> : null}
+      <ul className="space-y-2">
+        {tasks.map((task) => {
+          const id = String(task.id);
+          const finished = Boolean(task.completed_at);
+          const dueOn = task.due_on ? String(task.due_on) : "";
+          const late = !finished && dueOn && dueOn < today;
+          if (editing === id) {
+            return (
+              <li key={id} className="flex flex-wrap items-center gap-2 rounded-lg border border-zinc-200 bg-white p-3">
+                <input value={editBody} onChange={(event) => setEditBody(event.target.value)} className="field min-w-0 flex-1" aria-label="Edit task" />
+                <input value={editDue} onChange={(event) => setEditDue(event.target.value)} type="date" className="field w-40" aria-label="Edit due date" />
+                <button
+                  type="button"
+                  className="btn text-xs"
+                  onClick={() => {
+                    const text = editBody.trim();
+                    if (!text) return;
+                    void onUpdate(id, text, editDue).then((ok) => {
+                      if (ok) setEditing(null);
+                    });
+                  }}
+                >
+                  Save
+                </button>
+                <button type="button" className="btn-outline text-xs" onClick={() => setEditing(null)}>
+                  Cancel
+                </button>
+              </li>
+            );
+          }
+          return (
+            <li key={id} className="flex items-center gap-3 rounded-lg border border-zinc-200 bg-white px-3 py-2 text-sm">
+              <button
+                type="button"
+                role="checkbox"
+                aria-checked={finished}
+                aria-label={finished ? `Reopen ${String(task.body)}` : `Complete ${String(task.body)}`}
+                onClick={() => void onDone(id, !finished)}
+                className={`grid h-5 w-5 shrink-0 place-items-center rounded border ${finished ? "border-zinc-900 bg-zinc-900 text-white" : "border-zinc-300 bg-white text-zinc-300"}`}
+              >
+                <svg viewBox="0 0 24 24" className="h-3.5 w-3.5" aria-hidden="true">
+                  <path d="M5 12.5 9.2 17 19 7" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" />
+                </svg>
+              </button>
+              <span className="min-w-0 flex-1">
+                <span className={`block truncate ${finished ? "text-zinc-400 line-through" : "text-zinc-900"}`}>{String(task.body)}</span>
+                {dueOn ? <span className={`text-[11px] ${late ? "text-rose-600" : "text-zinc-500"}`}>Due {dueOn}</span> : null}
+              </span>
+              <button
+                type="button"
+                className="inline-flex h-8 w-8 items-center justify-center rounded-md text-zinc-500 hover:bg-zinc-100 hover:text-zinc-900"
+                aria-label={`Edit ${String(task.body)}`}
+                onClick={() => {
+                  setEditing(id);
+                  setEditBody(String(task.body ?? ""));
+                  setEditDue(dueOn);
+                }}
+              >
+                <AdminIcon name="pencil" size={14} />
+              </button>
+              <button
+                type="button"
+                className="inline-flex h-8 w-8 items-center justify-center rounded-md text-zinc-500 hover:bg-red-50 hover:text-red-700"
+                aria-label={`Delete ${String(task.body)}`}
+                onClick={() => void onDelete(id)}
+              >
+                <AdminIcon name="trash" size={14} />
+              </button>
+            </li>
+          );
+        })}
+      </ul>
+    </div>
   );
 }
 
-function BudgetList({
-  projects,
-  onSave,
-}: {
-  projects: Array<Record<string, unknown>>;
-  onSave: (projectId: string, category: string, amount: number) => void;
-}) {
-  if (projects.length === 0) return <p className="text-sm text-zinc-500">No projects to budget.</p>;
-  return (
-    <ul className="space-y-3">
-      {projects.map((project) => {
-        const budgets = (project.project_budgets as Array<{ amount_cents: number }>) ?? [];
-        const costs = (project.project_costs as Array<{ amount_cents: number }>) ?? [];
-        const time = (project.time_entries as Array<{ hours: number; rate_cents: number | null }>) ?? [];
-        const budget = budgets.reduce((sum, row) => sum + row.amount_cents, 0);
-        const labor = time.reduce(
-          (sum, row) => sum + (row.rate_cents == null ? 0 : Math.round(row.hours * row.rate_cents)),
-          0
-        );
-        const actual = costs.reduce((sum, row) => sum + row.amount_cents, 0) + labor;
-        const meter = budgetMeter(budgets.length === 0 ? null : budget, actual);
-        return (
-          <li key={String(project.id)} className="rounded-lg border border-zinc-200 bg-white p-4 text-sm">
-            <p className="font-medium">{String(project.name)}</p>
-            <p className="text-zinc-600">{meter.label}{meter.overageCents > 0 ? ` · ${formatCents(meter.overageCents)} over` : ""}</p>
-            <p className="text-xs text-zinc-500">Labor is included only when an internal rate is set. Processing fees and sales tax are excluded.</p>
-            <div className="mt-2 h-2 rounded bg-zinc-200" aria-hidden>
-              <div className="h-2 rounded bg-zinc-900" style={{ width: `${meter.barPercent}%` }} />
-            </div>
-            <form
-              className="mt-3 flex gap-2"
-              onSubmit={(event) => {
-                event.preventDefault();
-                const form = new FormData(event.currentTarget);
-                onSave(String(project.id), String(form.get("category")), Number(form.get("amount")));
-              }}
-            >
-              <select name="category" className="field" aria-label="Budget category">
-                {["design", "development", "contractors", "software", "hosting", "other", "labor"].map((category) => (
-                  <option key={category} value={category}>{category}</option>
-                ))}
-              </select>
-              <input name="amount" type="number" min="0" step="0.01" required className="field" aria-label="Budget amount" />
-              <button className="btn text-xs" type="submit">Save budget</button>
-            </form>
-          </li>
-        );
-      })}
-    </ul>
-  );
-}

@@ -12,12 +12,13 @@ import {
   hasSmtpConfig,
 } from "@/lib/invoice-email-server";
 import { hasStripeConfig } from "@/lib/stripe-checkout";
-import { hasTwilioConfig } from "@/lib/invoice-sms-server";
 import {
   getBinSummaries,
   getRecordsByBin,
   getStorageBackend,
 } from "@/lib/storage/internalDatabase";
+import { closedJobOpportunityIds, ensureApprovedJobQuotes } from "@/lib/crm/db";
+import { isQuoteForClosedJob, omitClosedJobQuotes } from "@/lib/document-list-meta";
 
 export const metadata = {
   title: "Dashboard | Over Drive OS",
@@ -34,12 +35,24 @@ export default async function AdminPage({ searchParams }: AdminPageProps) {
   const initialBin = isDataBinView(initialView) ? initialView : "clients";
 
   const scope = await getAdminPageStorageScope();
+  await ensureApprovedJobQuotes(scope.profileId).catch(() => undefined);
 
-  const [bins, initialRecords, dashboardStats] = await Promise.all([
+  const [rawBins, loadedRecords, dashboardStats, closedJobs] = await Promise.all([
     getBinSummaries(scope),
     getRecordsByBin(scope, initialBin),
     getAdminDashboardStats(scope),
+    closedJobOpportunityIds(scope.profileId).catch(() => new Set<string>()),
   ]);
+  const quoteRecords =
+    initialBin === "quotes" ? loadedRecords : await getRecordsByBin(scope, "quotes");
+  const hiddenQuotes = quoteRecords.filter((record) =>
+    isQuoteForClosedJob(record, closedJobs)
+  ).length;
+  const bins = rawBins.map((bin) =>
+    bin.binId === "quotes" ? { ...bin, count: Math.max(0, bin.count - hiddenQuotes) } : bin
+  );
+  const initialRecords =
+    initialBin === "quotes" ? omitClosedJobQuotes(loadedRecords, closedJobs) : loadedRecords;
 
   return (
     <Suspense
@@ -63,7 +76,6 @@ export default async function AdminPage({ searchParams }: AdminPageProps) {
             : hasSmtpConfig()
               ? "SMTP"
               : null,
-          smsConfigured: hasTwilioConfig(),
         }}
       />
     </Suspense>

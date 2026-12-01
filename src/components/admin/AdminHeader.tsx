@@ -4,23 +4,16 @@ import Link from "next/link";
 import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import AdminIcon from "@/components/admin/AdminIcons";
-import AdminProfileTag from "@/components/admin/AdminProfileTag";
 import {
   AdminSidebarNav,
   type AdminSidebarProps,
 } from "@/components/admin/AdminSidebar";
 
 type AdminHeaderProps = {
-  title?: string;
   sidebar?: AdminSidebarProps;
 };
 
-const HEADER_LINKS = [
-  { href: "/invoice", label: "Invoice App" },
-] as const;
-
 export default function AdminHeader({
-  title = "Admin Dashboard",
   sidebar,
 }: AdminHeaderProps) {
   const [menuOpen, setMenuOpen] = useState(false);
@@ -76,13 +69,6 @@ export default function AdminHeader({
           >
             <div className="admin-header-mobile-sheet-body">
               <div className="admin-sidebar-card admin-header-mobile-nav-card">
-                <div className="admin-sidebar-header admin-header-mobile-card-head">
-                  <AdminProfileTag />
-                  <p className="text-[10px] font-semibold uppercase tracking-[0.14em] text-zinc-400">
-                    Navigation
-                  </p>
-                </div>
-
                 {sidebar ? (
                   <AdminSidebarNav
                     {...sidebar}
@@ -106,8 +92,11 @@ export default function AdminHeader({
             Back to website
           </Link>
           <div className="admin-header-title">
-            <h1 className="truncate">{title}</h1>
-            <AdminProfileTag />
+            <img
+              src="/overdrive-logo.webp"
+              alt="Over Drive"
+              className="admin-header-logo"
+            />
           </div>
         </div>
 
@@ -118,20 +107,15 @@ export default function AdminHeader({
               Back to website
             </Link>
             <div className="admin-header-title">
-              <h1 className="truncate">{title}</h1>
-              <AdminProfileTag />
+              <img
+                src="/overdrive-logo.webp"
+                alt=""
+                className="admin-header-logo"
+              />
             </div>
           </div>
 
           <div className="flex shrink-0 items-center gap-2">
-            <nav className="hidden items-center gap-2 lg:flex">
-              {HEADER_LINKS.map((link) => (
-                <Link key={link.href} href={link.href} className="btn-outline text-xs">
-                  {link.label}
-                </Link>
-              ))}
-            </nav>
-
             <div ref={menuRef} className="lg:hidden">
               <button
                 type="button"

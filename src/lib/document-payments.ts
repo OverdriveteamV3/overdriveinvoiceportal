@@ -81,8 +81,8 @@ export async function recordDocumentPayment(
     return { error: "Document not found." };
   }
 
-  if (record.binId !== "documents" && record.binId !== "drafts") {
-    return { error: "Payments apply to invoices only." };
+  if (record.binId !== "documents" && record.binId !== "drafts" && record.binId !== "quotes") {
+    return { error: "Payments apply to invoices and quotes only." };
   }
 
   const state = await resolveStateForRecord(scope, record);
@@ -90,8 +90,8 @@ export async function recordDocumentPayment(
     return { error: "Could not load invoice details." };
   }
 
-  if (state.docType !== "Invoice") {
-    return { error: "Payments apply to invoices only." };
+  if (state.docType !== "Invoice" && state.docType !== "Quote") {
+    return { error: "Payments apply to invoices and quotes only." };
   }
 
   const before = calculateDraftTotals(state);

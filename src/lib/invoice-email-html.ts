@@ -1,6 +1,8 @@
 import {
   calculateDraftTotals,
   formatMoney,
+  stackHasRecurring,
+  systemLines,
   type DraftState,
 } from "@/lib/drafts";
 import { formatClientAddress, hasClientAddress } from "@/lib/client-form";
@@ -26,6 +28,23 @@ function esc(value: string): string {
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
     .replace(/"/g, "&quot;");
+}
+
+function lineTableRows(
+  items: DraftState["services"],
+  column: "qty" | "recurring" = "qty"
+): string {
+  return items
+    .map(
+      (item, index) => `<tr style="background:${index % 2 === 1 ? "#fafafa" : "#ffffff"};">
+        <td class="email-line-item" style="padding:10px 12px;border-bottom:1px solid #f4f4f5;font-size:13px;color:#18181b;">${esc((item.service ?? "").trim() || "-")}</td>
+        <td class="email-body-text" style="padding:10px 12px;border-bottom:1px solid #f4f4f5;border-left:1px solid #f4f4f5;font-size:13px;color:#3f3f46;">${esc((item.description ?? "").trim() || "-")}</td>
+        <td class="email-line-item" style="padding:10px 12px;border-bottom:1px solid #f4f4f5;border-left:1px solid #f4f4f5;font-size:13px;color:#27272a;text-align:center;">${column === "recurring" ? (item.recurring ? "Yes" : "No") : item.quantity}</td>
+        <td class="email-line-item" style="padding:10px 12px;border-bottom:1px solid #f4f4f5;border-left:1px solid #f4f4f5;font-size:13px;color:#27272a;text-align:right;">${moneyForEmail(item.unitPrice)}</td>
+        <td class="email-line-item" style="padding:10px 12px;border-bottom:1px solid #f4f4f5;border-left:1px solid #f4f4f5;font-size:13px;color:#27272a;font-weight:600;text-align:right;">${moneyForEmail(item.quantity * item.unitPrice)}</td>
+      </tr>`
+    )
+    .join("");
 }
 
 function fieldBlock(label: string, value: string | undefined | null): string {
@@ -109,37 +128,32 @@ export function generateInvoiceEmailHtml(
     typeof options === "string" ? { logoUrl: options } : (options ?? {});
   const logoDataUrl = renderOptions.logoUrl;
   const paymentUrl = renderOptions.paymentUrl ?? null;
-  const { docType, client, services, laborTitle, laborHours, laborRate, notes } =
-    state;
+  const { docType, client, services, notes } = state;
   const totals = calculateDraftTotals(state);
   const taxLabel = "Tax";
   const projectName = (client.projectName ?? "").trim() || "Untitled Project";
-  const hasLabor =
-    Boolean((laborTitle ?? "").trim()) || laborHours > 0 || laborRate > 0;
+  const laborLines = systemLines(state).filter(
+    (line) => line.title.trim() || line.description.trim() || line.hours > 0 || line.rate > 0
+  );
+  const hasLabor = laborLines.length > 0;
 
   const logoHtml = logoDataUrl
     ? `<img src="${logoDataUrl}" alt="Over Drive OS" width="140" style="display:block;height:auto;border:0;" />`
     : `<div style="font-size:14px;font-weight:700;color:#18181b;">Over Drive OS</div>`;
 
-  const lineRows = services
-    .map(
-      (item, index) => `<tr style="background:${index % 2 === 1 ? "#fafafa" : "#ffffff"};">
-        <td class="email-line-item" style="padding:10px 12px;border-bottom:1px solid #f4f4f5;font-size:13px;color:#18181b;">${esc((item.service ?? "").trim() || "-")}</td>
-        <td class="email-body-text" style="padding:10px 12px;border-bottom:1px solid #f4f4f5;border-left:1px solid #f4f4f5;font-size:13px;color:#3f3f46;">${esc((item.description ?? "").trim() || "-")}</td>
-        <td class="email-line-item" style="padding:10px 12px;border-bottom:1px solid #f4f4f5;border-left:1px solid #f4f4f5;font-size:13px;color:#27272a;text-align:center;">${item.quantity}</td>
-        <td class="email-line-item" style="padding:10px 12px;border-bottom:1px solid #f4f4f5;border-left:1px solid #f4f4f5;font-size:13px;color:#27272a;text-align:right;">${moneyForEmail(item.unitPrice)}</td>
-        <td class="email-line-item" style="padding:10px 12px;border-bottom:1px solid #f4f4f5;border-left:1px solid #f4f4f5;font-size:13px;color:#27272a;font-weight:600;text-align:right;">${moneyForEmail(item.quantity * item.unitPrice)}</td>
-      </tr>`
-    )
-    .join("");
+  const lineRows = lineTableRows(services);
+  const stackRows = lineTableRows(state.stack ?? [], "recurring");
 
   const laborHtml = hasLabor
     ? `<td width="50%" valign="top" style="padding-right:8px;">
         <table width="100%" cellpadding="0" cellspacing="0" style="border:1px solid #e4e4e7;border-radius:8px;background:#fafafa;">
           <tr><td style="padding:16px;">
             <div style="font-size:11px;font-weight:600;color:#9ca3af;text-transform:uppercase;letter-spacing:0.1em;margin-bottom:12px;">Systems | Applications</div>
-            ${(laborTitle ?? "").trim() ? `<div style="font-size:13px;color:#18181b;margin-bottom:8px;">${esc((laborTitle ?? "").trim())}</div>` : ""}
-            <div style="font-size:12px;color:#71717a;">${laborHours || 0} hrs @ ${moneyForEmail(laborRate)}</div>
+            ${laborLines
+              .map(
+                (line) => `<div style="font-size:13px;color:#18181b;margin-bottom:6px;">${esc(line.title.trim() || line.description.trim() || "System")} <span style="color:#71717a;">${line.hours || 0} hrs @ ${moneyForEmail(line.rate)}</span></div>`
+              )
+              .join("")}
             <div style="margin-top:12px;font-size:16px;font-weight:700;color:#18181b;text-align:right;">${moneyForEmail(totals.laborTotal)}</div>
           </td></tr>
         </table>
@@ -245,6 +259,20 @@ export function generateInvoiceEmailHtml(
             <tbody>${lineRows}</tbody>
           </table>
 
+          <div class="email-label" style="margin:16px 0 8px;font-size:11px;font-weight:600;color:#9ca3af;text-transform:uppercase;letter-spacing:0.1em;">Stack</div>
+          <table width="100%" cellpadding="0" cellspacing="0" class="email-bg" style="border:1px solid #e4e4e7;border-radius:8px;overflow:hidden;border-collapse:separate;${WHITE_BG}">
+            <thead>
+              <tr style="background:#f4f4f5;">
+                <th align="left" class="email-muted" style="padding:10px 12px;font-size:11px;font-weight:600;color:#71717a;text-transform:uppercase;">Item</th>
+                <th align="left" style="padding:10px 12px;border-left:1px solid #e4e4e7;font-size:11px;font-weight:600;color:#71717a;text-transform:uppercase;">Description</th>
+                <th align="center" style="padding:10px 12px;border-left:1px solid #e4e4e7;font-size:11px;font-weight:600;color:#71717a;text-transform:uppercase;">Recurring</th>
+                <th align="right" style="padding:10px 12px;border-left:1px solid #e4e4e7;font-size:11px;font-weight:600;color:#71717a;text-transform:uppercase;">Rate</th>
+                <th align="right" style="padding:10px 12px;border-left:1px solid #e4e4e7;font-size:11px;font-weight:600;color:#71717a;text-transform:uppercase;">Amount</th>
+              </tr>
+            </thead>
+            <tbody>${stackRows}</tbody>
+          </table>
+
           <table width="100%" cellpadding="0" cellspacing="0" style="margin-top:20px;">
             <tr>
               ${laborHtml}
@@ -254,6 +282,8 @@ export function generateInvoiceEmailHtml(
                     <div class="email-label" style="font-size:11px;font-weight:600;color:#9ca3af;text-transform:uppercase;letter-spacing:0.1em;margin-bottom:10px;">Summary</div>
                     <table width="100%" cellpadding="0" cellspacing="0">
                       ${summaryRow("Services", moneyForEmail(totals.serviceSubtotal))}
+                      ${summaryRow("Stack", moneyForEmail(totals.stackSubtotal))}
+                      ${stackHasRecurring(state) ? summaryRow("Recurring charges", moneyForEmail(totals.recurringTotal)) : ""}
                       ${summaryRow("Labor", moneyForEmail(totals.laborTotal))}
                       ${summaryRow("Subtotal", moneyForEmail(totals.subtotal))}
                       ${summaryRow(taxLabel, moneyForEmail(totals.taxAmount))}

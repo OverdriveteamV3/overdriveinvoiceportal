@@ -222,7 +222,7 @@ export default function SupportChat({ locale = "en" }: { locale?: Locale }) {
         .support-dock {
           position: fixed;
           z-index: 45;
-          right: 24px;
+          right: max(24px, calc(50vw - 660px + 24px));
           bottom: 24px;
           display: flex;
           flex-direction: column;

@@ -1,9 +1,7 @@
 import { DATA_BINS, isDataBinId, type DataBinId } from "@/lib/storage/dataBins";
 
 export const CRM_VIEWS = [
-  "prospects",
   "pipeline",
-  "orders",
   "projects",
   "wallet",
   "tasks",
@@ -17,12 +15,10 @@ export function isCrmView(view: AdminView): view is CrmView {
 }
 
 export const CRM_NAV: Array<{ id: CrmView; label: string; description: string }> = [
-  { id: "prospects", label: "Prospects", description: "Potential jobs to qualify" },
   { id: "pipeline", label: "Pipeline", description: "Leads and open opportunities" },
-  { id: "orders", label: "Orders", description: "Accepted scope and agreements" },
   { id: "projects", label: "Projects", description: "Delivery, onboarding, and revisions" },
-  { id: "wallet", label: "Wallet", description: "Invoices, collected money, and internal budgets" },
-  { id: "tasks", label: "Tasks", description: "Follow-ups and next actions" },
+  { id: "wallet", label: "Wallet", description: "Invoices and collected money" },
+  { id: "tasks", label: "Tasks", description: "A list of your own tasks" },
   { id: "messages", label: "Messages & Alerts", description: "Support chat and online status" },
 ];
 
@@ -44,7 +40,7 @@ export const ADMIN_NAV_GROUPS: AdminNavGroup[] = [
   },
   {
     title: "Services",
-    items: ["lineItems", "labor"],
+    items: ["lineItems"],
   },
 ];
 
@@ -62,6 +58,7 @@ export function parseAdminView(value: string | undefined): AdminView {
   if (!value) return "home";
   if (value === "home" || value === "integrations" || value === "team") return value;
   if (value === "payments" || value === "budgets") return "wallet";
+  if (value === "prospects" || value === "orders") return "home";
   if ((CRM_VIEWS as readonly string[]).includes(value)) return value as CrmView;
   if (isDataBinId(value)) return value;
   return "home";
@@ -77,6 +74,7 @@ export function parseAdminReturnFrom(
   if (value === "home") return "dashboard";
   if (value === "integrations" || value === "team") return value;
   if (value === "payments" || value === "budgets") return "wallet";
+  if (value === "prospects" || value === "orders") return "dashboard";
   if ((CRM_VIEWS as readonly string[]).includes(value)) return value as CrmView;
   if (isDataBinId(value)) return value;
   return null;

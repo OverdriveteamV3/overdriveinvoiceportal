@@ -147,6 +147,7 @@ type NewSubmission = {
   request: string;
   createdAt: string;
   name: string;
+  formName: string;
   company: string;
   email: string;
   phone: string;
@@ -230,6 +231,7 @@ function SubmissionCard({
   sequence,
   onSave,
   onDelete,
+  onDecide,
 }: {
   item: NewSubmission;
   sequence: number;
@@ -237,9 +239,12 @@ function SubmissionCard({
   highlighted: boolean;
   onSave: (draft: SubmissionDraft) => Promise<string | null>;
   onDelete: () => Promise<void>;
+  onDecide: (decision: "accept" | "decline", memo: string) => Promise<string | null>;
 }) {
   const brief = parseSubmissionBrief(item.description);
   const facts = [
+    { label: "Full name", value: (item.formName || "").trim() || "—" },
+    { label: "Phone", value: item.phone.trim() || "—" },
     item.request ? { label: "Request", value: item.request } : null,
     item.service ? { label: "Service", value: item.service } : null,
     item.budget ? { label: "Budget", value: item.budget } : null,
@@ -450,12 +455,105 @@ function SubmissionCard({
           ) : null}
         </div>
       ) : null}
-      <footer className="flex justify-end border-t border-zinc-100 px-4 py-3">
+      <footer className="flex flex-wrap items-center justify-end gap-2 border-t border-zinc-100 px-4 py-3">
+        <DecisionActions item={item} pending={pending} onDecide={onDecide} />
         <QuoteButton item={item} />
       </footer>
         </>
       ) : null}
     </article>
+  );
+}
+
+function DecisionActions({
+  item,
+  pending,
+  onDecide,
+}: {
+  item: NewSubmission;
+  pending: boolean;
+  onDecide: (decision: "accept" | "decline", memo: string) => Promise<string | null>;
+}) {
+  const [denying, setDenying] = useState(false);
+  const [memo, setMemo] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+
+  async function decide(decision: "accept" | "decline") {
+    setBusy(true);
+    setError("");
+    const message = await onDecide(decision, memo.trim());
+    setBusy(false);
+    if (message) setError(message);
+  }
+
+  return (
+    <div className="mr-auto flex min-w-0 flex-1 flex-col items-start gap-2">
+      {denying ? (
+        <form
+          className="flex w-full flex-wrap items-center gap-2"
+          onSubmit={(event) => {
+            event.preventDefault();
+            void decide("decline");
+          }}
+        >
+          <input
+            value={memo}
+            onChange={(event) => setMemo(event.target.value)}
+            required
+            placeholder="Tell the client why this was denied"
+            aria-label="Denial note"
+            className="min-w-[16rem] flex-1 rounded-md border border-zinc-200 px-3 py-2 text-xs text-zinc-900"
+            disabled={busy || pending}
+          />
+          <button
+            type="submit"
+            disabled={busy || pending || !memo.trim()}
+            className="rounded-md bg-rose-600 px-3 py-2 text-xs font-semibold text-white disabled:opacity-60"
+          >
+            {busy ? "Sending…" : "Send denial"}
+          </button>
+          <button
+            type="button"
+            className="rounded-md border border-zinc-200 px-3 py-2 text-xs font-semibold text-zinc-700"
+            onClick={() => {
+              setDenying(false);
+              setError("");
+            }}
+            disabled={busy}
+          >
+            Cancel
+          </button>
+        </form>
+      ) : (
+        <span className="flex flex-wrap gap-2">
+          <button
+            type="button"
+            disabled={busy || pending}
+            className="rounded-md bg-emerald-600 px-3 py-2 text-xs font-semibold text-white disabled:opacity-60"
+            onClick={() => {
+              if (!window.confirm(`Approve ${item.title || "this job"}? The client will see it in their portal.`)) return;
+              void decide("accept");
+            }}
+          >
+            {busy ? "Saving…" : "Approve"}
+          </button>
+          <button
+            type="button"
+            disabled={busy || pending}
+            className="rounded-md border border-rose-200 bg-white px-3 py-2 text-xs font-semibold text-rose-700 disabled:opacity-60"
+            onClick={() => setDenying(true)}
+          >
+            Deny
+          </button>
+        </span>
+      )}
+      {error ? (
+        <p className="text-xs text-rose-700" role="alert">
+          {error}
+        </p>
+      ) : null}
+    </div>
   );
 }
 
@@ -507,6 +605,7 @@ function NewSubmissionTab({
   onToggle,
   onSave,
   onDelete,
+  onDecide,
 }: {
   submissions: NewSubmission[];
   open: boolean;
@@ -516,6 +615,7 @@ function NewSubmissionTab({
   onToggle: () => void;
   onSave: (id: string, draft: SubmissionDraft) => Promise<string | null>;
   onDelete: (id: string) => Promise<void>;
+  onDecide: (id: string, decision: "accept" | "decline", memo: string) => Promise<string | null>;
 }) {
   const count = submissions.length;
   return (
@@ -566,6 +666,7 @@ function NewSubmissionTab({
                 highlighted={item.id === focusId}
                 onSave={(draft) => onSave(item.id, draft)}
                 onDelete={() => onDelete(item.id)}
+                onDecide={(decision, memo) => onDecide(item.id, decision, memo)}
               />
             ))
           )}
@@ -713,6 +814,26 @@ export default function AdminDashboardPanel({
                 setAddingId(null);
               }
             }}
+            onDecide={async (id, decision, memo) => {
+              setSubmissionError("");
+              setAddingId(id);
+              try {
+                const response = await fetch(`/api/crm/opportunities/${id}`, {
+                  method: "POST",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify({ action: "decide", decision, memo }),
+                });
+                const body = (await response.json().catch(() => null)) as { error?: string } | null;
+                if (!response.ok) return body?.error || "Could not update this submission.";
+                setSubmissions((current) => (current ? current.filter((item) => item.id !== id) : current));
+                if (decision === "accept") await onClientSaved?.();
+                return null;
+              } catch {
+                return "Could not update this submission.";
+              } finally {
+                setAddingId(null);
+              }
+            }}
           />
         </section>
       ) : null}
@@ -722,11 +843,11 @@ export default function AdminDashboardPanel({
           accent="amber"
           icon="folder-open"
           label="Open"
-          value={String(stats.openInvoices)}
-          detail={`${formatMoney(stats.outstandingBalance)} due`}
-          href="/admin?view=documents&from=dashboard"
-          barValue={stats.openInvoices}
-          barMax={invoiceTotal}
+          value={String(stats.wonJobs)}
+          detail={formatMoney(stats.wonTotal)}
+          href="/admin?view=pipeline&from=dashboard"
+          barValue={stats.wonJobs}
+          barMax={Math.max(stats.wonJobs, 1)}
         />
         <MetricCard
           accent="emerald"
@@ -760,20 +881,20 @@ export default function AdminDashboardPanel({
         />
         <MetricCard
           accent="violet"
-          icon="user-plus"
-          label="New clients"
-          value={String(stats.newClients)}
-          detail={`${stats.totalClients} total`}
-          href="/admin?view=clients&from=dashboard"
-          barValue={stats.newClients}
-          barMax={Math.max(stats.totalClients, 1)}
+          icon="credit-card"
+          label="Deposits"
+          value={formatMoney(stats.collectedDeposits)}
+          detail={`${stats.depositCount} taken`}
+          href="/admin?view=wallet&from=dashboard"
+          barValue={stats.depositCount}
+          barMax={Math.max(stats.depositCount, 1)}
         />
         <MetricCard
           accent="zinc"
           icon="drafts"
           label="Drafts"
-          value={String(stats.activeDrafts)}
-          detail={`${stats.totalInvoices} invoices`}
+          value={formatMoney(stats.draftsTotal)}
+          detail={`${stats.activeDrafts} ${stats.activeDrafts === 1 ? "draft" : "drafts"}`}
           href="/admin?view=drafts&from=dashboard"
           barValue={stats.activeDrafts}
           barMax={Math.max(stats.activeDrafts, 1)}

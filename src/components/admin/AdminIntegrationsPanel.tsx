@@ -13,7 +13,6 @@ export type AdminIntegrationsInfo = {
   stripeConfigured: boolean;
   emailConfigured: boolean;
   emailProvider: string | null;
-  smsConfigured: boolean;
 };
 
 type AdminIntegrationsPanelProps = {
@@ -74,7 +73,7 @@ function IntegrationCard({
 export default function AdminIntegrationsPanel({
   integrations,
 }: AdminIntegrationsPanelProps) {
-  const { backend, stripeConfigured, emailConfigured, emailProvider, smsConfigured } =
+  const { backend, stripeConfigured, emailConfigured, emailProvider } =
     integrations;
 
   return (
@@ -110,24 +109,6 @@ export default function AdminIntegrationsPanel({
           ) : (
             <p className="text-xs text-zinc-500">
               Add Hostinger SMTP or Resend credentials in environment variables.
-            </p>
-          )}
-        </IntegrationCard>
-
-        <IntegrationCard
-          title="SMS delivery"
-          description="Texts quote and invoice summaries to client phone numbers."
-          connected={smsConfigured}
-          icon="mail"
-        >
-          {smsConfigured ? (
-            <p className="text-sm text-zinc-700">
-              Active provider:{" "}
-              <span className="font-semibold text-zinc-900">Twilio</span>
-            </p>
-          ) : (
-            <p className="text-xs text-zinc-500">
-              Add Twilio credentials in environment variables.
             </p>
           )}
         </IntegrationCard>

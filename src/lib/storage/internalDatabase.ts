@@ -13,7 +13,7 @@ import {
   ensureDirectoryClientLinks,
   pruneDocumentSnapshotClients,
 } from "@/lib/client-balances";
-import { isCatalogLineItemRecord } from "@/lib/catalog-line-items";
+import { isLineItemBinCatalogRecord } from "@/lib/catalog-line-items";
 import { isDirectoryClientRecord } from "@/lib/catalog-clients";
 import {
   belongsToScope,
@@ -45,7 +45,7 @@ function filterBinRecords(
 ): StoredRecord[] {
   return records.filter((record) => {
     if (record.binId !== binId) return false;
-    if (binId === "lineItems") return isCatalogLineItemRecord(record);
+    if (binId === "lineItems") return isLineItemBinCatalogRecord(record);
     if (binId === "clients") return isDirectoryClientRecord(record);
     return true;
   });
@@ -77,7 +77,8 @@ export async function getBinSummaries(
       record.data.kind !== "account-socials" &&
       record.data.kind !== "integration-settings" &&
       record.data.kind !== "network-chat" &&
-      record.data.kind !== "site-security"
+      record.data.kind !== "site-security" &&
+      record.data.kind !== "pipeline-presets"
   );
 
   return (Object.keys(DATA_BINS) as DataBinId[]).map((binId) => {
@@ -114,7 +115,8 @@ export async function getRecordsByBin(
         record.data.kind !== "account-socials" &&
         record.data.kind !== "integration-settings" &&
         record.data.kind !== "network-chat" &&
-        record.data.kind !== "site-security"
+        record.data.kind !== "site-security" &&
+        record.data.kind !== "pipeline-presets"
     )
     .sort(
     (a, b) =>

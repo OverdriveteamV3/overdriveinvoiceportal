@@ -5,6 +5,12 @@ export function dollarsToCents(dollars: number): number {
   return Math.round(dollars * 100);
 }
 
+export function centsFromBudget(value: string): number {
+  const cleaned = value.trim().replace(/[$,\s]/g, "");
+  if (!/^\d+(\.\d{1,2})?$/.test(cleaned)) return 0;
+  return dollarsToCents(Number(cleaned));
+}
+
 export function formatCents(cents: number, currency = USD): string {
   const amount = (Number.isFinite(cents) ? cents : 0) / 100;
   return new Intl.NumberFormat("en-US", {

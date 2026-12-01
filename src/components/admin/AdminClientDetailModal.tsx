@@ -6,6 +6,7 @@ import AdminClientProfileUpload, {
   AdminClientAvatar,
 } from "@/components/admin/AdminClientProfileUpload";
 import AdminClientAddressCard from "@/components/admin/AdminClientAddressCard";
+import AdminClientContactFields from "@/components/admin/AdminClientContactFields";
 import AdminBalanceBreakdownCard from "@/components/admin/AdminBalanceBreakdownCard";
 import AdminDocumentDetailModal from "@/components/admin/AdminDocumentDetailModal";
 import AdminInvoicePaymentPanel from "@/components/admin/AdminInvoicePaymentPanel";
@@ -23,9 +24,10 @@ import {
 } from "@/lib/client-balances";
 import {
   EMPTY_CLIENT_FORM,
+  extraContactValues,
   formatClientAddress,
-  formatPhoneNumber,
   hasClientAddress,
+  savedContactFields,
   type ClientFormData,
 } from "@/lib/client-form";
 import { formatMoney } from "@/lib/drafts";
@@ -48,7 +50,9 @@ function catalogToForm(record: StoredRecord): ClientFormData {
     clientName: catalog.clientName,
     companyName: catalog.companyName,
     email: catalog.email,
+    emails: extraContactValues(record.data.emails),
     phone: catalog.phone,
+    phones: extraContactValues(record.data.phones),
     url: catalog.url,
     profileImage: catalog.profileImage,
     addressLine1: catalog.addressLine1,
@@ -428,6 +432,14 @@ export default function AdminClientDetailModal({
     setForm((prev) => ({ ...prev, [field]: value }));
   };
 
+  const setContactList = (kind: "email" | "phone", values: string[]) => {
+    if (kind === "email") {
+      setForm((prev) => ({ ...prev, email: values[0] ?? "", emails: values.slice(1) }));
+      return;
+    }
+    setForm((prev) => ({ ...prev, phone: values[0] ?? "", phones: values.slice(1) }));
+  };
+
   const handleSave = async (event: React.FormEvent) => {
     event.preventDefault();
     const clientName = form.clientName.trim();
@@ -448,8 +460,7 @@ export default function AdminClientDetailModal({
           ...client.data,
           clientName,
           companyName: form.companyName.trim(),
-          email: form.email.trim(),
-          phone: form.phone.trim(),
+          ...savedContactFields(form),
           url: form.url.trim(),
           profileImage: form.profileImage,
           addressLine1: form.addressLine1.trim(),
@@ -629,16 +640,32 @@ export default function AdminClientDetailModal({
           <div className={embedded ? "" : "min-h-0 flex-1 overflow-y-auto"}>
             <div className="space-y-5 px-6 py-5">
               <dl className="grid gap-3 text-sm">
-              {catalog.email ? (
+              {[catalog.email, ...catalog.emails].filter((value) => value.trim()).length > 0 ? (
                 <div className="flex gap-3">
                   <dt className="w-16 shrink-0 text-zinc-400">Email</dt>
-                  <dd className="min-w-0 truncate text-zinc-800">{catalog.email}</dd>
+                  <dd className="min-w-0 space-y-1 text-zinc-800">
+                    {[catalog.email, ...catalog.emails]
+                      .map((value) => value.trim())
+                      .filter(Boolean)
+                      .map((value) => (
+                        <div key={value} className="truncate">
+                          {value}
+                        </div>
+                      ))}
+                  </dd>
                 </div>
               ) : null}
-              {catalog.phone ? (
+              {[catalog.phone, ...catalog.phones].filter((value) => value.trim()).length > 0 ? (
                 <div className="flex gap-3">
                   <dt className="w-16 shrink-0 text-zinc-400">Phone</dt>
-                  <dd className="text-zinc-800">{catalog.phone}</dd>
+                  <dd className="space-y-1 text-zinc-800">
+                    {[catalog.phone, ...catalog.phones]
+                      .map((value) => value.trim())
+                      .filter(Boolean)
+                      .map((value) => (
+                        <div key={value}>{value}</div>
+                      ))}
+                  </dd>
                 </div>
               ) : null}
               {catalog.url ? (
@@ -656,7 +683,9 @@ export default function AdminClientDetailModal({
                 </div>
               ) : null}
               {!catalog.email &&
+              catalog.emails.length === 0 &&
               !catalog.phone &&
+              catalog.phones.length === 0 &&
               !catalog.url &&
               !hasClientAddress(catalog) ? (
                 <p className="text-sm text-zinc-500">No contact details on file.</p>
@@ -770,37 +799,14 @@ export default function AdminClientDetailModal({
                 disabled={saving}
               />
             </div>
-            <div className="grid gap-4 sm:grid-cols-2">
-              <div>
-                <label className="doc-label" htmlFor="edit-email">
-                  Email
-                </label>
-                <input
-                  id="edit-email"
-                  className="field"
-                  type="email"
-                  placeholder="client@email.com"
-                  value={form.email}
-                  onChange={(e) => update("email", e.target.value)}
-                  disabled={saving}
-                />
-              </div>
-              <div>
-                <label className="doc-label" htmlFor="edit-phone">
-                  Phone
-                </label>
-                <input
-                  id="edit-phone"
-                  className="field"
-                  placeholder="(555) 555-5555"
-                  value={form.phone}
-                  onChange={(e) =>
-                    update("phone", formatPhoneNumber(e.target.value))
-                  }
-                  disabled={saving}
-                />
-              </div>
-            </div>
+            <AdminClientContactFields
+              idPrefix="edit"
+              emails={[form.email, ...form.emails]}
+              phones={[form.phone, ...form.phones]}
+              onEmailsChange={(values) => setContactList("email", values)}
+              onPhonesChange={(values) => setContactList("phone", values)}
+              disabled={saving}
+            />
             <AdminClientAddressCard
               values={form}
               onChange={(field, value) =>
