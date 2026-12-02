@@ -179,9 +179,10 @@ export async function upsertRecord(
 }
 
 function invoiceDataFromQuote(data: Record<string, unknown>): Record<string, unknown> {
-  const next = { ...data, docType: "Invoice" };
-  if (next.state && typeof next.state === "object") {
-    next.state = { ...(next.state as Record<string, unknown>), docType: "Invoice" };
+  const next: Record<string, unknown> = { ...data, docType: "Invoice" };
+  const state = next.state;
+  if (state && typeof state === "object") {
+    next.state = { ...(state as Record<string, unknown>), docType: "Invoice" };
   }
   return next;
 }

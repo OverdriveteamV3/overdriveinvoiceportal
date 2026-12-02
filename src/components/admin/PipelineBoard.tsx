@@ -2806,7 +2806,7 @@ function LeadOverlay({
     ]).then(([team, account]) => {
       if (stop) return;
       const members = Array.isArray(team?.members) ? team.members : [];
-      const people = members.flatMap((member: { id?: unknown; name?: unknown; email?: unknown; role?: unknown }) => {
+      const people: { id: string; name: string; role: string; email: string }[] = members.flatMap((member: { id?: unknown; name?: unknown; email?: unknown; role?: unknown }) => {
         const role = String(member.role ?? "");
         const name = String(member.name ?? "").trim();
         if ((role !== "admin" && role !== "agent") || !name) return [];
