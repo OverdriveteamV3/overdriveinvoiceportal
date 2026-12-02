@@ -168,10 +168,8 @@ export function logoOnly(service: string): boolean {
 }
 
 export function visibleSteps(service: string): number[] {
-  return logoOnly(service) ? [0, 1, 3, 5, 6] : [0, 1, 2, 3, 4, 5, 6];
+  return logoOnly(service) ? [0, 3, 5, 6] : [0, 2, 3, 5, 6];
 }
-
-const HEX = /^#[0-9a-fA-F]{6}$/;
 
 export function stepError(intake: QuoteIntake, step: number): string {
   if (step === 0) {
@@ -184,20 +182,12 @@ export function stepError(intake: QuoteIntake, step: number): string {
       if (intake.launchDate < today) return "The target launch date cannot be in the past.";
     }
   }
-  if (step === 1) {
-    const gmail = intake.projectGmail.trim().toLowerCase();
-    if (!gmail.endsWith("@gmail.com")) return "Use a project Gmail address.";
-    if (!intake.gmailConfirmed) return "Confirm that you control this Gmail.";
-  }
   if (step === 2 && !logoOnly(intake.service)) {
     if (!intake.ownsDomain) return "Say whether you already own a domain.";
     if (intake.ownsDomain === "yes" && !intake.domain.trim()) return "Add the domain you own.";
   }
   if (step === 3 && intake.customFunction.trim().length > 0 && intake.customFunction.trim().length < 12) {
     return "Describe the custom function in a little more detail.";
-  }
-  if (step === 4 && !logoOnly(intake.service)) {
-    if (intake.palette.some((color) => !HEX.test(color))) return "Each palette color needs a hex value like #0780f7.";
   }
   if (step === 6) {
     if (!intake.policyAccepted) return "Accept the onboarding policy to submit.";

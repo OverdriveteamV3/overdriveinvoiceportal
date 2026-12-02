@@ -5,7 +5,7 @@ import {
   parseBinId,
 } from "@/lib/storage/internalDatabase";
 import { getBinMeta } from "@/lib/storage/dataBins";
-import { closedJobOpportunityIds, ensureApprovedJobQuotes } from "@/lib/crm/db";
+import { closedJobOpportunityIds, ensureApprovedJobQuotes, promoteFinishedJobQuotes } from "@/lib/crm/db";
 import { omitClosedJobQuotes } from "@/lib/document-list-meta";
 
 type RouteContext = { params: Promise<{ binId: string }> };
@@ -21,8 +21,9 @@ export async function GET(_request: Request, context: RouteContext) {
     return NextResponse.json({ error: "Invalid bin ID" }, { status: 400 });
   }
 
-  if (binId === "quotes") {
+  if (binId === "quotes" || binId === "documents") {
     await ensureApprovedJobQuotes(scopeResult.profileId).catch(() => undefined);
+    await promoteFinishedJobQuotes(scopeResult.profileId).catch(() => undefined);
   }
 
   let records = await getRecordsByBin(scopeResult, binId);

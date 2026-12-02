@@ -11,6 +11,7 @@ import AdminBalanceBreakdownCard from "@/components/admin/AdminBalanceBreakdownC
 import AdminDocumentDetailModal from "@/components/admin/AdminDocumentDetailModal";
 import AdminInvoicePaymentPanel from "@/components/admin/AdminInvoicePaymentPanel";
 import AdminIcon from "@/components/admin/AdminIcons";
+import StorageAttachmentPanel from "@/components/storage/StorageAttachmentPanel";
 import { adminViewPath } from "@/components/admin/admin-nav";
 import { formatCents } from "@/lib/crm/money";
 import { SALES_STAGE_LABELS, type SalesStage } from "@/lib/crm/stages";
@@ -754,6 +755,7 @@ export default function AdminClientDetailModal({
                 openingDocumentId={openingDocumentId}
               />
             </div>
+            <StorageAttachmentPanel entityType="customer" entityId={client.id} />
           </div>
         ) : (
           <form

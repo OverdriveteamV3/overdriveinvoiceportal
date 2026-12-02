@@ -98,23 +98,33 @@ export default function AccountMenu({ locale, name, email, avatarUrl, className 
             {displayName}
           </p>
           {!navStyle ? (
-            <Link
-              role="menuitem"
-              href="/portal"
-              className="mt-1 block rounded-lg px-2.5 py-2.5 text-sm text-zinc-700 no-underline hover:bg-zinc-100 hover:text-zinc-900"
-              onClick={() => setOpen(false)}
-            >
-              {es ? "Tus proyectos" : "Your projects"}
-            </Link>
+            <>
+              <Link
+                role="menuitem"
+                href="/portal"
+                className="mt-1 block rounded-lg px-2.5 py-2.5 text-sm text-zinc-700 no-underline hover:bg-zinc-100 hover:text-zinc-900"
+                onClick={() => setOpen(false)}
+              >
+                {es ? "Tus proyectos" : "Your projects"}
+              </Link>
+              <Link
+                role="menuitem"
+                href="/portal/storage"
+                className="mt-1 block rounded-lg px-2.5 py-2.5 text-sm text-zinc-700 no-underline hover:bg-zinc-100 hover:text-zinc-900"
+                onClick={() => setOpen(false)}
+              >
+                {es ? "Mis archivos" : "My Storage"}
+              </Link>
+              <Link
+                role="menuitem"
+                href="/portal/settings"
+                className="block rounded-lg px-2.5 py-2.5 text-sm text-zinc-700 no-underline hover:bg-zinc-100 hover:text-zinc-900"
+                onClick={() => setOpen(false)}
+              >
+                {es ? "Ajustes" : "Settings"}
+              </Link>
+            </>
           ) : null}
-          <Link
-            role="menuitem"
-            href="/portal/settings"
-            className={`${navStyle ? "mt-1 " : ""}block rounded-lg px-2.5 py-2.5 text-sm text-zinc-700 no-underline hover:bg-zinc-100 hover:text-zinc-900`}
-            onClick={() => setOpen(false)}
-          >
-            {es ? "Ajustes" : "Settings"}
-          </Link>
           <form action={signOutAccount}>
             <button
               type="submit"

@@ -8,7 +8,6 @@ import { displayBudget, formatBudget, formatPhoneNumber } from "@/lib/client-for
 import { ONBOARDING_SECTIONS } from "@/lib/onboarding/policy";
 import {
   CONTACT_METHODS,
-  PAGE_CHOICES,
   QUOTE_SERVICES,
   logoOnly,
   stepError,
@@ -57,7 +56,12 @@ export default function QuoteWizard({
   const es = locale === "es";
   const steps = useMemo(() => visibleSteps(initial.service), [initial.service]);
   const [intake, setIntake] = useState<QuoteIntake>({ ...initial, email });
-  const [cursor, setCursor] = useState(() => Math.max(0, steps.indexOf(initialStep)));
+  const [cursor, setCursor] = useState(() => {
+    const exact = steps.indexOf(initialStep);
+    if (exact >= 0) return exact;
+    const next = steps.findIndex((item) => item > initialStep);
+    return next >= 0 ? next : 0;
+  });
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [saving, setSaving] = useState(false);
@@ -252,30 +256,6 @@ export default function QuoteWizard({
           </QuoteSection>
         ) : null}
 
-        {step === 1 ? (
-          <QuoteSection title={es ? "Gmail del proyecto" : "Project Gmail"}>
-            <label>
-              Gmail
-              <input
-                type="email"
-                value={intake.projectGmail}
-                placeholder="project@gmail.com"
-                onChange={(event) => patch({ projectGmail: event.target.value })}
-              />
-            </label>
-            <label className="quote-check">
-              <input
-                type="checkbox"
-                checked={intake.gmailConfirmed}
-                onChange={(event) => patch({ gmailConfirmed: event.target.checked })}
-              />
-              {es
-                ? "Controlo la recuperación y la verificación en dos pasos de esta cuenta."
-                : "I control recovery and two-factor authentication on this account."}
-            </label>
-          </QuoteSection>
-        ) : null}
-
         {step === 2 && !logoOnly(intake.service) ? (
           <QuoteSection title={es ? "Dominio y correo" : "Domain and email"}>
             <label>
@@ -292,10 +272,6 @@ export default function QuoteWizard({
                 <input value={intake.domain} onChange={(event) => patch({ domain: event.target.value })} />
               </label>
             ) : null}
-            <label>
-              {es ? "Registrador" : "Registrar"}
-              <input value={intake.registrar} onChange={(event) => patch({ registrar: event.target.value })} />
-            </label>
             {intake.preferredDomains.map((name, index) => (
               <label key={index}>
                 {es ? `Nombre preferido ${index + 1}` : `Preferred name ${index + 1}`}
@@ -314,63 +290,38 @@ export default function QuoteWizard({
 
         {step === 3 ? (
           <QuoteSection title={es ? "Funciones" : "Features"}>
-            <label className="quote-check">
-              <input type="checkbox" checked={intake.booking} onChange={(event) => patch({ booking: event.target.checked })} />
-              {es ? "Reservas" : "Booking"}
-            </label>
-            <label className="quote-check">
-              <input type="checkbox" checked={intake.dashboard} onChange={(event) => patch({ dashboard: event.target.checked })} />
-              {es ? "Panel" : "Dashboard"}
-            </label>
-            {!logoOnly(intake.service) ? (
-              <>
-                <label className="quote-check">
-                  <input type="checkbox" checked={intake.payments} onChange={(event) => patch({ payments: event.target.checked })} />
-                  {es ? "Pagos" : "Payments"}
+            <div className="quote-feature-grid">
+              {(
+                [
+                  ["booking", es ? "Reservas" : "Booking", es ? "Citas y reservas en el sitio." : "Appointments and reservations on the site."],
+                  ["dashboard", es ? "Panel" : "Dashboard", es ? "Una vista privada para el negocio." : "A private view for the business."],
+                  ...(logoOnly(intake.service)
+                    ? []
+                    : ([
+                        ["payments", es ? "Pagos" : "Payments", es ? "Cobrar pagos en el sitio." : "Collect payment on the site."],
+                        ["sms", "SMS", es ? "Avisos por mensaje de texto." : "Text updates for customers."],
+                      ] as const)),
+                ] as const
+              ).map(([key, label, detail]) => (
+                <label key={key} className="quote-feature">
+                  <input
+                    type="checkbox"
+                    checked={intake[key]}
+                    onChange={(event) => patch({ [key]: event.target.checked })}
+                  />
+                  <strong>{label}</strong>
+                  <span>{detail}</span>
                 </label>
-                <label className="quote-check">
-                  <input type="checkbox" checked={intake.sms} onChange={(event) => patch({ sms: event.target.checked })} />
-                  SMS
-                </label>
-              </>
-            ) : null}
+              ))}
+            </div>
             <label>
               {es ? "Función a medida" : "Custom function"}
-              <textarea value={intake.customFunction} onChange={(event) => patch({ customFunction: event.target.value })} />
+              <textarea
+                value={intake.customFunction}
+                placeholder={es ? "Describe cualquier otra función que deba hacer el proyecto." : "Describe anything else this project should do."}
+                onChange={(event) => patch({ customFunction: event.target.value })}
+              />
             </label>
-          </QuoteSection>
-        ) : null}
-
-        {step === 4 && !logoOnly(intake.service) ? (
-          <QuoteSection title={es ? "Diseño y páginas" : "Design and pages"}>
-            {intake.palette.map((color, index) => (
-              <label key={index}>
-                {es ? `Color ${index + 1}` : `Color ${index + 1}`}
-                <input
-                  value={color}
-                  onChange={(event) => {
-                    const palette = [...intake.palette] as QuoteIntake["palette"];
-                    palette[index] = event.target.value;
-                    patch({ palette });
-                  }}
-                />
-              </label>
-            ))}
-            {PAGE_CHOICES.map((page) => (
-              <label key={page} className="quote-check">
-                <input
-                  type="checkbox"
-                  checked={intake.pages.includes(page)}
-                  onChange={(event) => {
-                    const pages = event.target.checked
-                      ? [...intake.pages, page]
-                      : intake.pages.filter((item) => item !== page);
-                    patch({ pages });
-                  }}
-                />
-                {page}
-              </label>
-            ))}
           </QuoteSection>
         ) : null}
 
@@ -403,42 +354,57 @@ export default function QuoteWizard({
 
         {step === 6 ? (
           <QuoteSection title={es ? "Revisión" : "Review"}>
-            <p>{intake.projectName} · {intake.service}</p>
-            <div
-              className="quote-policy"
-              onScroll={(event) => {
-                const node = event.currentTarget;
-                if (node.scrollHeight - node.scrollTop - node.clientHeight < 24) setPolicyOpen(true);
-              }}
-            >
-              {ONBOARDING_SECTIONS.map((section) => (
-                <article key={section.title}>
-                  <h2>{section.title}</h2>
-                  <p>{section.body}</p>
-                </article>
-              ))}
-              <p>
-                {es
-                  ? "El anticipo de la cotización emitida es el 50% salvo que la cotización diga otra cosa."
-                  : "The deposit on the issued quote is 50% unless that quote says otherwise."}
-              </p>
+            <div className="quote-agreement">
+              <header className="quote-agreement-head">
+                <div>
+                  <p className="quote-agreement-kicker">{es ? "Acuerdo de incorporación" : "Onboarding agreement"}</p>
+                  <p className="quote-agreement-project">{intake.projectName}</p>
+                </div>
+                <p className="quote-agreement-service">{intake.service}</p>
+              </header>
+              <div
+                className="quote-policy"
+                onScroll={(event) => {
+                  const node = event.currentTarget;
+                  if (node.scrollHeight - node.scrollTop - node.clientHeight < 24) setPolicyOpen(true);
+                }}
+              >
+                {ONBOARDING_SECTIONS.map((section, index) => (
+                  <article key={section.title}>
+                    <h2>
+                      <span>{String(index + 1).padStart(2, "0")}</span>
+                      {section.title}
+                    </h2>
+                    <p>{section.body}</p>
+                  </article>
+                ))}
+                <p className="quote-agreement-note">
+                  {es
+                    ? "El anticipo de la cotización emitida es el 50% salvo que la cotización diga otra cosa."
+                    : "The deposit on the issued quote is 50% unless that quote says otherwise."}
+                </p>
+              </div>
+              <div className="quote-sign">
+                <button type="button" className="quote-read" data-done={policyOpen ? "true" : "false"} onClick={() => setPolicyOpen(true)}>
+                  {policyOpen
+                    ? (es ? "Acuerdo revisado" : "Agreement reviewed")
+                    : (es ? "Confirmo que revisé el acuerdo" : "I have reviewed this agreement")}
+                </button>
+                <label className="quote-check">
+                  <input
+                    type="checkbox"
+                    checked={intake.policyAccepted}
+                    disabled={!policyOpen}
+                    onChange={(event) => patch({ policyAccepted: event.target.checked })}
+                  />
+                  {es ? "Acepto la política de incorporación" : "I accept the onboarding policy"}
+                </label>
+                <label>
+                  {es ? "Nombre completo" : "Full name"}
+                  <input value={intake.typedName} onChange={(event) => patch({ typedName: event.target.value })} />
+                </label>
+              </div>
             </div>
-            <button type="button" onClick={() => setPolicyOpen(true)}>
-              {es ? "Ya leí la política" : "I opened the policy"}
-            </button>
-            <label className="quote-check">
-              <input
-                type="checkbox"
-                checked={intake.policyAccepted}
-                disabled={!policyOpen}
-                onChange={(event) => patch({ policyAccepted: event.target.checked })}
-              />
-              {es ? "Acepto la política de incorporación" : "I accept the onboarding policy"}
-            </label>
-            <label>
-              {es ? "Nombre completo" : "Full name"}
-              <input value={intake.typedName} onChange={(event) => patch({ typedName: event.target.value })} />
-            </label>
           </QuoteSection>
         ) : null}
 
@@ -447,9 +413,6 @@ export default function QuoteWizard({
         <div className="quote-actions">
           <button type="button" disabled={cursor === 0 || saving} onClick={() => setCursor((value) => Math.max(0, value - 1))}>
             {es ? "Atrás" : "Back"}
-          </button>
-          <button type="button" disabled={saving} onClick={() => persist(step)}>
-            {es ? "Guardar borrador" : "Save draft"}
           </button>
           {cursor < shown.length - 1 ? (
             <button type="button" disabled={saving} onClick={next}>{es ? "Siguiente" : "Next"}</button>
@@ -539,9 +502,99 @@ export default function QuoteWizard({
           background-position: right 14px center;
           background-size: 16px 16px;
         }
-        .quote-check { display: flex; gap: 10px; align-items: center; font-weight: 600; }
-        .quote-check input { width: 16px; height: 16px; min-height: 16px; padding: 0; }
-        .quote-policy { max-height: 220px; overflow: auto; border: 1px solid #d7dee4; border-radius: 10px; padding: 12px; }
+        .quote-page .quote-check {
+          display: flex;
+          flex-direction: row;
+          flex-wrap: nowrap;
+          gap: 10px;
+          align-items: center;
+          white-space: nowrap;
+          font-weight: 600;
+        }
+        .quote-page .quote-check input { width: 16px; height: 16px; min-height: 16px; padding: 0; flex: 0 0 16px; }
+        .quote-feature-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+        .quote-page .quote-feature {
+          display: grid;
+          grid-template-columns: 18px minmax(0, 1fr);
+          column-gap: 24px;
+          row-gap: 2px;
+          align-items: center;
+          margin: 0;
+          padding: 14px 16px;
+          border: 1px solid #d5dee6;
+          border-radius: 12px;
+          background: #fff;
+          cursor: pointer;
+        }
+        .quote-feature:has(input:checked) { border-color: #0780f7; background: #f3f8ff; }
+        .quote-feature input {
+          grid-row: 1 / span 2;
+          width: 18px;
+          height: 18px;
+          min-height: 18px;
+          margin: 0;
+          padding: 0;
+          accent-color: #0780f7;
+        }
+        .quote-feature strong { font-size: 14px; font-weight: 700; line-height: 1.2; }
+        .quote-feature span { color: #66727e; font-size: 13px; font-weight: 500; line-height: 1.35; }
+        .quote-agreement { border: 1px solid #d5dee6; border-radius: 12px; background: #fff; overflow: hidden; }
+        .quote-agreement-head {
+          display: flex;
+          justify-content: space-between;
+          align-items: flex-end;
+          gap: 16px;
+          padding: 16px 18px;
+          border-bottom: 1px solid #e7ebef;
+          background: #f6f8fa;
+        }
+        .quote-agreement-kicker {
+          margin: 0;
+          color: #5c6b78;
+          font-size: 11px;
+          font-weight: 700;
+          letter-spacing: 0.14em;
+          text-transform: uppercase;
+        }
+        .quote-agreement-project { margin: 4px 0 0; font-size: 18px; font-weight: 700; line-height: 1.2; }
+        .quote-agreement-service { margin: 0; color: #3d4b55; font-size: 13px; font-weight: 600; text-align: right; }
+        .quote-page .quote-policy { max-height: 280px; overflow: auto; margin: 0; padding: 0 18px 8px; border: 0; border-radius: 0; }
+        .quote-policy article { padding: 14px 0; border-bottom: 1px solid #eef2f5; }
+        .quote-policy h2 {
+          display: flex;
+          align-items: baseline;
+          gap: 10px;
+          margin: 0 0 6px;
+          color: #151f24;
+          font-family: Arial, Helvetica, sans-serif;
+          font-size: 14px;
+          font-weight: 700;
+          line-height: 1.3;
+        }
+        .quote-policy h2 span { color: #5c6b78; font-size: 12px; font-weight: 700; letter-spacing: 0.04em; }
+        .quote-policy p { margin: 0; color: #3d4b55; font-size: 14px; font-weight: 400; line-height: 1.55; }
+        .quote-agreement-note { margin-top: 14px; color: #151f24; font-size: 13px; }
+        .quote-sign {
+          display: grid;
+          gap: 14px;
+          padding: 16px 18px 18px;
+          border-top: 1px solid #e7ebef;
+          background: #f6f8fa;
+        }
+        .quote-page .quote-read {
+          justify-self: start;
+          min-height: 36px;
+          padding: 0 12px;
+          border: 1px solid #c5d0d8;
+          border-radius: 8px;
+          background: #fff;
+          color: #151f24;
+          font: inherit;
+          font-size: 13px;
+          font-weight: 700;
+          cursor: pointer;
+        }
+        .quote-page .quote-read[data-done="true"] { background: #eef3f6; color: #3d4b55; cursor: default; }
         .quote-actions { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 10px; margin: 16px 0 64px; }
         .quote-actions button {
           min-height: 44px;
@@ -560,7 +613,9 @@ export default function QuoteWizard({
         .quote-error { margin: 14px 0 0; color: #9f1239; font-size: 14px; }
         .quote-page :focus-visible { outline: 3px solid #4590ad; outline-offset: 3px; }
         @media (max-width: 720px) {
-          .quote-fields { grid-template-columns: 1fr; }
+          .quote-fields, .quote-feature-grid { grid-template-columns: 1fr; }
+          .quote-agreement-head { flex-direction: column; align-items: flex-start; }
+          .quote-agreement-service { text-align: left; }
           .quote-span { grid-column: auto; }
           .quote-header { flex-wrap: wrap; gap: 12px; min-height: 0; padding: 16px 0; }
           .quote-actions { justify-content: stretch; }

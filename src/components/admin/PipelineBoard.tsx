@@ -4,6 +4,8 @@ import { useEffect, useRef, useState, type DragEvent } from "react";
 import { createPortal } from "react-dom";
 import { useRouter } from "next/navigation";
 import AdminIcon from "@/components/admin/AdminIcons";
+import StorageAttachmentPanel from "@/components/storage/StorageAttachmentPanel";
+import { putSigned, storageFetch } from "@/components/storage/storage-client";
 import AdminPaymentControls from "@/components/admin/AdminPaymentControls";
 import { formatCents } from "@/lib/crm/money";
 import {
@@ -14,6 +16,7 @@ import {
 } from "@/lib/crm/pipeline-map";
 import { PIPELINE_TASKS } from "@/lib/crm/pipeline-tasks";
 import type { SalesStage } from "@/lib/crm/stages";
+import { submitDocumentPayment } from "@/lib/document-payment-api";
 import { calculateDraftTotals, createDefaultState, formatMoney, saveDraftToLibrary, type DraftState } from "@/lib/drafts";
 import {
   fetchRecordById,
@@ -97,7 +100,7 @@ type JobDraft = {
 
 type PipelineBoardProps = {
   opportunities: PipelineLead[];
-  onCreate: (body: Record<string, string>) => Promise<boolean>;
+  onCreate: (body: Record<string, string>) => Promise<{ opportunityId: string } | null>;
   onStage: (id: string, stage: string) => Promise<boolean>;
   onSave: (id: string, draft: JobDraft) => Promise<boolean>;
   onDelete: (id: string) => Promise<boolean>;
@@ -120,6 +123,70 @@ type BoardSettings = {
   colors: Record<string, string>;
   locked: string[];
 };
+
+const COLD_F = 32;
+const HOT_F = 100;
+
+function clampHeat(value: unknown) {
+  const next = Math.round(Number(value));
+  if (!Number.isFinite(next)) return 66;
+  return Math.min(HOT_F, Math.max(COLD_F, next));
+}
+
+function leadHeat(row: PipelineLead) {
+  const raw = row.intake && typeof row.intake === "object" ? row.intake.temperatureF : undefined;
+  if (raw === undefined || raw === null || raw === "") return 66;
+  return clampHeat(raw);
+}
+
+function heatShade(fahrenheit: number) {
+  const t = (clampHeat(fahrenheit) - COLD_F) / (HOT_F - COLD_F);
+  const stop = t < 0.5 ? 0 : 1;
+  const amount = stop === 0 ? t / 0.5 : (t - 0.5) / 0.5;
+  const mix = (from: number, to: number) => Math.round(from + (to - from) * amount);
+  const background = stop === 0
+    ? [mix(219, 254), mix(234, 249), mix(254, 195)]
+    : [mix(254, 254), mix(249, 226), mix(195, 226)];
+  const border = stop === 0
+    ? [mix(147, 253), mix(197, 224), mix(253, 71)]
+    : [mix(253, 252), mix(224, 165), mix(71, 165)];
+  return {
+    background: `rgb(${background.join(", ")})`,
+    border: `rgb(${border.join(", ")})`,
+  };
+}
+
+function HeatSlider({
+  value,
+  onChange,
+  disabled,
+}: {
+  value: number;
+  onChange: (value: number) => void;
+  disabled?: boolean;
+}) {
+  const shade = heatShade(value);
+  return (
+    <label className="block min-w-0 flex-1">
+      <span className="flex items-center justify-between text-[10px] font-semibold uppercase tracking-wide text-zinc-500">
+        <span>Hot</span>
+        <span className="tabular-nums normal-case tracking-normal text-zinc-800">{value}°F</span>
+        <span>Cold</span>
+      </span>
+      <input
+        type="range"
+        min={COLD_F}
+        max={HOT_F}
+        value={HOT_F + COLD_F - value}
+        aria-label="Lead temperature"
+        disabled={disabled}
+        onChange={(event) => onChange(HOT_F + COLD_F - Number(event.target.value))}
+        className="heat-slider mt-1 w-full"
+        style={{ ["--heat-thumb" as string]: shade.border }}
+      />
+    </label>
+  );
+}
 
 function daysInStage(updatedAt: string) {
   return Math.max(0, Math.floor((Date.now() - new Date(updatedAt).getTime()) / 86400000));
@@ -198,6 +265,37 @@ async function projectPayTarget(opportunityId: string): Promise<{ id: string; ba
   return null;
 }
 
+async function ensureJobPaymentTarget(row: PipelineLead): Promise<{ id: string; balanceDue: number }> {
+  const existing = await projectPayTarget(row.id);
+  if (existing) return existing;
+  const state = await quoteDraftForLead(row);
+  await upsertStorageRecord({
+    id: `quote-${row.id}`,
+    binId: "quotes",
+    source: "invoice-app",
+    data: {
+      draftId: row.id,
+      docType: "Quote",
+      projectName: state.client.projectName,
+      documentNumber: state.client.documentNumber,
+      opportunityId: row.id,
+      state,
+    },
+  });
+  notifyStorageChanged();
+  return { id: `quote-${row.id}`, balanceDue: calculateDraftTotals(state).balanceDue };
+}
+
+async function recordWalletCollection(opportunityId: string, amount: number, note: string) {
+  await readJson(
+    await fetch("/api/crm/payments/job", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ opportunityId, amount, note }),
+    })
+  );
+}
+
 async function readJson(response: Response) {
   const body = await response.json().catch(() => ({}));
   if (!response.ok) throw new Error(body.error || "Request failed.");
@@ -218,6 +316,7 @@ export default function PipelineBoard({
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({ won: true, lost: true });
   const [dragOver, setDragOver] = useState<string | null>(null);
   const [overrides, setOverrides] = useState<Record<string, SalesStage>>({});
+  const [heatOverrides, setHeatOverrides] = useState<Record<string, number>>({});
   const [placements, setPlacements] = useState<Record<string, string>>({});
   const [openId, setOpenId] = useState<string | null>(null);
   const [closedColumn, setClosedColumn] = useState<"won" | "lost" | null>(null);
@@ -592,12 +691,10 @@ export default function PipelineBoard({
         </button>
       </div>
       {adding ? (
-        <div className="flex justify-end">
-          <AddLeadForm
-            onCreate={onCreate}
-            onDone={() => setAdding(false)}
-          />
-        </div>
+        <AddLeadForm
+          onCreate={onCreate}
+          onDone={() => setAdding(false)}
+        />
       ) : null}
       <div
         ref={scrollerRef}
@@ -771,6 +868,8 @@ export default function PipelineBoard({
                         key={row.id}
                         row={row}
                         stage={stageOf(row)}
+                        columnId={columnIdOf(row)}
+                        phases={visibleColumns.map((column) => ({ id: column.id, label: column.label }))}
                         dimmed={nudgeOnly && !needsNudge(row)}
                         onDragStart={(id) => {
                           draggingId.current = id;
@@ -779,6 +878,8 @@ export default function PipelineBoard({
                         onSave={onSave}
                         onDelete={onDelete}
                         onStage={onStage}
+                        onMove={move}
+                        onHeat={(value) => setHeatOverrides((current) => ({ ...current, [row.id]: value }))}
                         onOpen={() => setOpenId(row.id)}
                       />
                     ))
@@ -800,6 +901,7 @@ export default function PipelineBoard({
         columns={visibleColumns}
         colors={phaseColors}
         presets={presets}
+        heats={heatOverrides}
         onOpen={setOpenId}
         onEdit={setPresetColumn}
       />
@@ -1038,6 +1140,7 @@ function PhaseWork({
   columns,
   colors: phaseColors,
   presets,
+  heats,
   onOpen,
   onEdit,
 }: {
@@ -1045,6 +1148,7 @@ function PhaseWork({
   columns: BoardColumn[];
   colors: Record<string, string>;
   presets: Record<string, CheckItem[]>;
+  heats: Record<string, number>;
   onOpen: (id: string) => void;
   onEdit: (columnId: string) => void;
 }) {
@@ -1070,52 +1174,19 @@ function PhaseWork({
           );
           const checklist = rows.length === 0 ? presetFor(column.id) : [];
           return (
-            <article key={column.id} className={`flex items-center gap-3 rounded-lg border px-3 py-2 ${theme.column}`}>
-              <div className="w-36 shrink-0">
-                <p className={`text-[11px] font-extrabold uppercase tracking-wide ${theme.title}`}>{column.label}</p>
-                <p className={`text-[11px] font-medium tabular-nums ${theme.meta}`}>
-                  {rows.length === 1 ? "1 job" : `${rows.length} jobs`}
-                  {" · "}
-                  {rows.length === 0 ? "—" : `${finished}/${total}`}
-                </p>
-              </div>
-              <div className="h-1.5 w-16 shrink-0 overflow-hidden rounded-full bg-white/80">
-                <div
-                  className={`h-full ${theme.bar}`}
-                  style={{ width: total > 0 ? `${Math.round((finished / total) * 100)}%` : "0%" }}
-                />
-              </div>
-              {rows.length === 0 ? (
-                <ul className="flex min-w-0 flex-1 items-center gap-3 overflow-x-auto">
-                  {checklist.map((item) => (
-                    <li key={item.id} className="flex shrink-0 items-center gap-1.5 text-[12px] text-zinc-600">
-                      <span className="h-2 w-2 shrink-0 rounded-full border border-zinc-400 bg-white" />
-                      <span>{item.label}</span>
-                    </li>
-                  ))}
-                </ul>
-              ) : (
-                <ul className="flex min-w-0 flex-1 items-center gap-2 overflow-x-auto">
-                  {rows.map((row, index) => (
-                    <PhaseJob
-                      key={row.id}
-                      row={row}
-                      items={lists[index].items}
-                      done={lists[index].done}
-                      onOpen={onOpen}
-                    />
-                  ))}
-                </ul>
-              )}
-              <button
-                type="button"
-                className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-zinc-500 hover:bg-white hover:text-zinc-900"
-                aria-label={`Edit ${column.label} tasks`}
-                onClick={() => onEdit(column.id)}
-              >
-                <AdminIcon name="pencil" size={14} />
-              </button>
-            </article>
+            <PhaseRow
+              key={column.id}
+              column={column}
+              theme={theme}
+              rows={rows}
+              lists={lists}
+              finished={finished}
+              total={total}
+              checklist={checklist}
+              heats={heats}
+              onOpen={onOpen}
+              onEdit={onEdit}
+            />
           );
         })}
       </div>
@@ -1123,13 +1194,124 @@ function PhaseWork({
   );
 }
 
+function PhaseRow({
+  column,
+  theme,
+  rows,
+  lists,
+  finished,
+  total,
+  checklist,
+  heats,
+  onOpen,
+  onEdit,
+}: {
+  column: BoardColumn;
+  theme: { column: string; title: string; meta: string; bar: string };
+  rows: Array<PipelineLead & { boardColumn: string }>;
+  lists: Array<{ items: CheckItem[]; done: Set<string> }>;
+  finished: number;
+  total: number;
+  checklist: CheckItem[];
+  heats: Record<string, number>;
+  onOpen: (id: string) => void;
+  onEdit: (columnId: string) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  return (
+    <article className={`flex flex-col gap-3 rounded-lg border px-3 py-2 ${theme.column}`}>
+      <div className="flex items-center gap-3">
+        <button
+          type="button"
+          className="flex w-36 shrink-0 items-center gap-1.5 text-left"
+          aria-expanded={open}
+          aria-label={open ? `Collapse ${column.label}` : `Expand ${column.label}`}
+          onClick={() => setOpen((value) => !value)}
+        >
+          <AdminIcon name="chevron-down" size={13} className={`shrink-0 text-zinc-500 transition-transform ${open ? "rotate-180" : ""}`} />
+          <span className="min-w-0">
+            <span className={`block text-[11px] font-extrabold uppercase tracking-wide ${theme.title}`}>{column.label}</span>
+            <span className={`block text-[11px] font-medium tabular-nums ${theme.meta}`}>
+              {rows.length === 1 ? "1 job" : `${rows.length} jobs`}
+              {" · "}
+              {rows.length === 0 ? "—" : `${finished}/${total}`}
+            </span>
+          </span>
+        </button>
+        <div className="h-1.5 w-16 shrink-0 overflow-hidden rounded-full bg-white/80">
+          <div
+            className={`h-full ${theme.bar}`}
+            style={{ width: total > 0 ? `${Math.round((finished / total) * 100)}%` : "0%" }}
+          />
+        </div>
+        {open || rows.length === 0 ? <span className="min-w-0 flex-1" /> : (
+          <ul className="flex min-w-0 flex-1 items-center gap-2 overflow-x-auto">
+            {rows.map((row) => {
+              const details = jobDraft(row);
+              const fahrenheit = heats[row.id] ?? leadHeat(row);
+              const shade = heatShade(fahrenheit);
+              return (
+                <li key={row.id} className="shrink-0">
+                  <button
+                    type="button"
+                    className="rounded-md border px-2 py-1 text-left text-[11px] font-semibold text-zinc-900"
+                    style={{ backgroundColor: shade.background, borderColor: shade.border }}
+                    onClick={() => onOpen(row.id)}
+                  >
+                    {details.name || "Client"}
+                    <span className="ml-1.5 font-medium tabular-nums text-zinc-700">{fahrenheit}°F</span>
+                  </button>
+                </li>
+              );
+            })}
+          </ul>
+        )}
+        <button
+          type="button"
+          className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-zinc-500 hover:bg-white hover:text-zinc-900"
+          aria-label={`Edit ${column.label} tasks`}
+          onClick={() => onEdit(column.id)}
+        >
+          <AdminIcon name="pencil" size={14} />
+        </button>
+      </div>
+      {open && rows.length === 0 ? (
+        <ul className="flex flex-wrap gap-x-4 gap-y-2">
+          {checklist.map((item) => (
+            <li key={item.id} className="flex items-center gap-1.5 text-[12px] text-zinc-600">
+              <span className="h-2 w-2 shrink-0 rounded-full border border-zinc-400 bg-white" />
+              <span>{item.label}</span>
+            </li>
+          ))}
+        </ul>
+      ) : null}
+      {open && rows.length > 0 ? (
+        <ul className="grid grid-cols-[repeat(auto-fit,minmax(11rem,1fr))] gap-3">
+          {rows.map((row, index) => (
+            <PhaseJob
+              key={row.id}
+              row={row}
+              fahrenheit={heats[row.id] ?? leadHeat(row)}
+              items={lists[index].items}
+              done={lists[index].done}
+              onOpen={onOpen}
+            />
+          ))}
+        </ul>
+      ) : null}
+    </article>
+  );
+}
+
 function PhaseJob({
   row,
+  fahrenheit,
   items,
   done,
   onOpen,
 }: {
   row: PipelineLead;
+  fahrenheit: number;
   items: CheckItem[];
   done: Set<string>;
   onOpen: (id: string) => void;
@@ -1138,9 +1320,10 @@ function PhaseJob({
   const details = jobDraft(row);
   const title = details.title || "Untitled project";
   const doneCount = items.filter((item) => done.has(item.id)).length;
+  const shade = heatShade(fahrenheit);
 
   return (
-    <li className="shrink-0 rounded-md bg-white/80">
+    <li className="min-w-0 rounded-md border" style={{ backgroundColor: shade.background, borderColor: shade.border }}>
       <div className="flex items-center gap-1 px-2 py-1.5">
         <button
           type="button"
@@ -1158,7 +1341,10 @@ function PhaseJob({
               {doneCount}/{items.length}
             </span>
           </span>
-          <span className="block truncate text-[11px] text-zinc-500">{title}</span>
+          <span className="mt-0.5 flex items-baseline justify-between gap-2">
+            <span className="min-w-0 truncate text-[11px] text-zinc-500">{title}</span>
+            <span className="shrink-0 text-[11px] font-semibold tabular-nums text-zinc-800">{fahrenheit}°F</span>
+          </span>
         </button>
       </div>
       {open ? (
@@ -1439,63 +1625,169 @@ function AddLeadForm({
   onDone: () => void;
 }) {
   const [saving, setSaving] = useState(false);
+  const [files, setFiles] = useState<File[]>([]);
+  const [error, setError] = useState("");
+  const [createdId, setCreatedId] = useState<string | null>(null);
+  const [heatF, setHeatF] = useState(66);
 
-  return (
-    <form
-      className="w-72 space-y-2 rounded-lg border border-zinc-200 bg-white p-3"
-      onSubmit={(event) => {
-        event.preventDefault();
-        const form = new FormData(event.currentTarget);
-        const target = event.currentTarget;
-        setSaving(true);
-        void onCreate({
-          displayName: String(form.get("displayName") ?? ""),
-          title: String(form.get("title") ?? ""),
-          email: String(form.get("email") ?? ""),
-          source: String(form.get("source") ?? "manual"),
-        }).then((ok) => {
-          setSaving(false);
-          if (ok) {
-            target.reset();
-            onDone();
-          }
-        });
-      }}
+  function addFiles(list: File[]) {
+    setFiles((current) => [...current, ...list].slice(0, 20));
+  }
+
+  return createPortal(
+    <div
+      className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-zinc-950/40 p-4 sm:p-8"
+      onClick={onDone}
     >
-      <input name="displayName" required className="field" placeholder="Name" aria-label="Lead name" disabled={saving} />
-      <input name="title" required className="field" placeholder="Project" aria-label="Project" disabled={saving} />
-      <input name="email" type="email" className="field" placeholder="Email" aria-label="Email" disabled={saving} />
-      <select name="source" className="select-field" aria-label="Source" defaultValue="manual" disabled={saving}>
-        {SOURCE_OPTIONS.map(([value, label]) => (
-          <option key={value} value={value}>
-            {label}
-          </option>
-        ))}
-      </select>
-      <button type="submit" className="btn w-full text-xs" disabled={saving}>
-        {saving ? "Adding…" : "Add lead"}
-      </button>
-    </form>
+      <form
+        className="w-full max-w-lg space-y-3 rounded-2xl border border-zinc-200 bg-white p-5 shadow-xl"
+        onClick={(event) => event.stopPropagation()}
+        onSubmit={(event) => {
+          event.preventDefault();
+          const form = new FormData(event.currentTarget);
+          setSaving(true);
+          setError("");
+          void (async () => {
+            const id = createdId ?? (await onCreate({
+              displayName: String(form.get("displayName") ?? ""),
+              title: String(form.get("title") ?? ""),
+              email: String(form.get("email") ?? ""),
+              source: String(form.get("source") ?? "manual"),
+              temperatureF: String(heatF),
+            }))?.opportunityId ?? null;
+            if (!id) {
+              setSaving(false);
+              setError("Could not add this lead.");
+              return;
+            }
+            setCreatedId(id);
+            try {
+              for (const file of files) {
+                const session = await storageFetch<
+                  | { alreadyDone: true }
+                  | { alreadyDone: false; sessionId: string; signedUrl: string }
+                >("/api/storage/upload/init", {
+                  method: "POST",
+                  body: JSON.stringify({
+                    filename: file.name,
+                    size: file.size,
+                    mime: file.type,
+                    entityType: "lead",
+                    entityId: id,
+                    visibility: "internal",
+                    idempotencyKey: crypto.randomUUID(),
+                  }),
+                });
+                if (!session.alreadyDone) {
+                  await putSigned(session.signedUrl, file, () => undefined);
+                  await storageFetch("/api/storage/upload/finalize", {
+                    method: "POST",
+                    body: JSON.stringify({ sessionId: session.sessionId }),
+                  });
+                }
+              }
+              onDone();
+            } catch (uploadError) {
+              setError(uploadError instanceof Error ? uploadError.message : "The lead was saved, but a file did not upload.");
+            } finally {
+              setSaving(false);
+            }
+          })();
+        }}
+      >
+        <div>
+          <h2 className="text-lg font-semibold text-zinc-900">New lead</h2>
+          <p className="text-sm text-zinc-500">Add the lead, then attach files for this record.</p>
+        </div>
+        <input name="displayName" required className="field" placeholder="Name" aria-label="Lead name" disabled={saving || Boolean(createdId)} />
+        <input name="title" required className="field" placeholder="Project" aria-label="Project" disabled={saving || Boolean(createdId)} />
+        <input name="email" type="email" className="field" placeholder="Email" aria-label="Email" disabled={saving || Boolean(createdId)} />
+        <HeatSlider value={heatF} onChange={setHeatF} disabled={saving || Boolean(createdId)} />
+        <select name="source" className="select-field" aria-label="Source" defaultValue="manual" disabled={saving || Boolean(createdId)}>
+          {SOURCE_OPTIONS.map(([value, label]) => (
+            <option key={value} value={value}>
+              {label}
+            </option>
+          ))}
+        </select>
+        <div
+          className="rounded-lg border border-dashed border-zinc-300 px-3 py-4 text-center text-xs text-zinc-500"
+          onDragOver={(event) => event.preventDefault()}
+          onDrop={(event) => {
+            event.preventDefault();
+            addFiles(Array.from(event.dataTransfer.files ?? []));
+          }}
+        >
+          Drop files for this lead
+          <label className="mt-2 block cursor-pointer font-medium text-zinc-700">
+            Browse
+            <input
+              type="file"
+              multiple
+              className="sr-only"
+              disabled={saving}
+              onChange={(event) => {
+                addFiles(Array.from(event.target.files ?? []));
+                event.target.value = "";
+              }}
+            />
+          </label>
+        </div>
+        {files.length ? (
+          <ul className="space-y-1 text-sm text-zinc-700">
+            {files.map((file, index) => (
+              <li key={`${file.name}-${index}`} className="flex items-center justify-between gap-2">
+                <span className="min-w-0 truncate">{file.name}</span>
+                <button
+                  type="button"
+                  className="text-xs text-zinc-500"
+                  disabled={saving}
+                  onClick={() => setFiles((current) => current.filter((_, item) => item !== index))}
+                >
+                  Remove
+                </button>
+              </li>
+            ))}
+          </ul>
+        ) : null}
+        {error ? <p className="text-sm text-rose-700">{error}</p> : null}
+        <div className="flex justify-end gap-2">
+          <button type="button" className="btn-outline text-xs" onClick={onDone} disabled={saving}>Cancel</button>
+          <button type="submit" className="btn text-xs" disabled={saving}>
+            {saving ? "Adding…" : "Add lead"}
+          </button>
+        </div>
+      </form>
+    </div>,
+    document.body
   );
 }
 
 function LeadCard({
   row,
   stage,
+  columnId,
+  phases,
   dimmed,
   onDragStart,
   onSave,
   onDelete,
   onStage,
+  onMove,
+  onHeat,
   onOpen,
 }: {
   row: PipelineLead;
   stage: SalesStage;
+  columnId: string;
+  phases: Array<{ id: string; label: string }>;
   dimmed: boolean;
   onDragStart: (id: string) => void;
   onSave: PipelineBoardProps["onSave"];
   onDelete: PipelineBoardProps["onDelete"];
   onStage: PipelineBoardProps["onStage"];
+  onMove: (id: string, columnId: string) => Promise<boolean>;
+  onHeat: (value: number) => void;
   onOpen: () => void;
 }) {
   const [open, setOpen] = useState(false);
@@ -1504,10 +1796,22 @@ function LeadCard({
   const [saving, setSaving] = useState(false);
   const [deleteStep, setDeleteStep] = useState<null | "warn" | "confirm">(null);
   const [message, setMessage] = useState("");
+  const [paying, setPaying] = useState(false);
+  const [openingPayment, setOpeningPayment] = useState(false);
+  const [payRecordId, setPayRecordId] = useState("");
+  const [balanceDue, setBalanceDue] = useState<number | null>(null);
+  const [heatF, setHeatF] = useState(() => leadHeat(row));
+  const heatSave = useRef<number | null>(null);
+  const savedHeat = leadHeat(row);
+  useEffect(() => {
+    setHeatF(savedHeat);
+  }, [row.id, savedHeat]);
+  const phaseIndex = phases.findIndex((phase) => phase.id === columnId);
+  const previousPhase = phaseIndex > 0 ? phases[phaseIndex - 1] : null;
+  const nextPhase = phaseIndex >= 0 && phaseIndex < phases.length - 1 ? phases[phaseIndex + 1] : null;
   const age = daysInStage(row.updated_at);
   const followUp = Boolean(row.follow_up_on && row.follow_up_on <= todayIso());
   const stale = age >= 7;
-  const intake = row.intake && Object.keys(row.intake).length > 0 ? row.intake : null;
   const dragged = useRef(false);
   const details = jobDraft(row);
   const detailRows: Array<[string, string]> = [
@@ -1524,13 +1828,90 @@ function LeadCard({
     ["Follow-up", row.follow_up_on || ""],
     ["Value", formatCents(row.estimated_value_cents, row.currency)],
     ["Stage", stage.replaceAll("_", " ")],
+    ["Temperature", `${heatF}°F`],
   ];
+
+  function updateHeat(next: number) {
+    const value = clampHeat(next);
+    setHeatF(value);
+    onHeat(value);
+    if (heatSave.current) window.clearTimeout(heatSave.current);
+    heatSave.current = window.setTimeout(() => {
+      void fetch(`/api/crm/opportunities/${row.id}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "pipeline", temperatureF: value }),
+      })
+        .then((response) => readJson(response))
+        .then(() => setMessage(""))
+        .catch((error: unknown) => {
+          setMessage(error instanceof Error ? error.message : "Could not save the temperature.");
+        });
+    }, 300);
+  }
+
+  async function shiftPhase(phase: { id: string; label: string } | null) {
+    if (!phase || saving) return;
+    setSaving(true);
+    setMessage("");
+    const ok = await onMove(row.id, phase.id);
+    setSaving(false);
+    if (!ok) setMessage(`Could not move this job to ${phase.label}.`);
+  }
+
+  async function openCardPayment() {
+    if (paying) {
+      setPaying(false);
+      return;
+    }
+    setOpeningPayment(true);
+    setMessage("");
+    try {
+      const target = await ensureJobPaymentTarget(row);
+      setPayRecordId(target.id);
+      setBalanceDue(target.balanceDue);
+      setPaying(true);
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : "Could not open the payment.");
+    } finally {
+      setOpeningPayment(false);
+    }
+  }
+
+  async function finishJob() {
+    setSaving(true);
+    setMessage("");
+    try {
+      const target = await ensureJobPaymentTarget(row);
+      if (target.balanceDue > 0.01) {
+        await submitDocumentPayment(target.id, { markPaid: true });
+        await recordWalletCollection(row.id, target.balanceDue, "Finished job");
+      }
+      const ok = await onMove(row.id, "won");
+      setMessage(
+        ok
+          ? "Paid the remaining balance to the wallet and marked this job as a win."
+          : "The balance was paid, but this job could not be marked as a win."
+      );
+    } catch (error) {
+      const text = error instanceof Error ? error.message : "Could not finish this job.";
+      if (/already paid/i.test(text)) {
+        const ok = await onMove(row.id, "won");
+        setMessage(ok ? "Marked this job as a win." : "Could not mark this job as a win.");
+      } else {
+        setMessage(text);
+      }
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  const shade = heatShade(heatF);
 
   return (
     <article
-      className={`rounded-lg border border-zinc-200 bg-white text-xs ${open ? "p-2.5" : "px-2 py-1.5"} ${
-        dimmed ? "opacity-40" : ""
-      }`}
+      className={`rounded-lg border text-xs ${open ? "p-2.5" : "px-2 py-1.5"} ${dimmed ? "opacity-40" : ""}`}
+      style={{ backgroundColor: shade.background, borderColor: shade.border }}
     >
       <div className="flex items-center gap-1">
         <button
@@ -1601,6 +1982,7 @@ function LeadCard({
             </p>
           ) : null}
           <div className="mt-2 space-y-2">
+            <HeatSlider value={heatF} onChange={updateHeat} />
             <div className="flex items-center justify-end">
             <button
               type="button"
@@ -1694,9 +2076,16 @@ function LeadCard({
                 <AdminIcon name="drafts" size={12} />
                 Draft
               </button>
+              <button
+                type="button"
+                disabled={saving}
+                onClick={() => void finishJob()}
+                className="inline-flex items-center gap-1 rounded-md bg-emerald-50 px-1.5 py-1 text-[10px] font-semibold text-emerald-800 hover:bg-emerald-100 disabled:opacity-60"
+              >
+                {saving ? "Finishing…" : "Finish job"}
+              </button>
             </div>
           </div>
-          {message && !intake ? <p className="mt-1 text-[10px] text-zinc-600">{message}</p> : null}
       {editing ? (
         <form
           className="mt-2 space-y-2 border-t border-zinc-100 pt-2"
@@ -1730,70 +2119,52 @@ function LeadCard({
           </div>
         </form>
       ) : null}
-      {intake ? (
-        <div className="mt-2 space-y-2 text-xs" onClick={(event) => event.stopPropagation()}>
-          <p className="text-zinc-600">{String(intake.description ?? row.description ?? "")}</p>
-          <div className="flex flex-wrap gap-1.5">
-            <button
-              type="button"
-              className="btn-outline text-[11px]"
-              onClick={async () => {
-                try {
-                  await readJson(
-                    await fetch("/api/admin/stack", {
-                      method: "POST",
-                      headers: { "Content-Type": "application/json" },
-                      body: JSON.stringify({
-                        opportunityId: row.id,
-                        items: [
-                          {
-                            serviceKey: "client-stack",
-                            owner: "client",
-                            estCost: "",
-                            notes: "Acknowledged from the pipeline.",
-                          },
-                        ],
-                      }),
-                    })
-                  );
-                  setMessage("Stack acknowledged.");
-                } catch (error) {
-                  setMessage(error instanceof Error ? error.message : "Could not acknowledge the stack.");
-                }
-              }}
-            >
-              Acknowledge stack
-            </button>
-            <button
-              type="button"
-              className="btn-outline text-[11px]"
-              onClick={async () => {
-                try {
-                  const result = await readJson(
-                    await fetch("/api/admin/quote/suggest", {
-                      method: "POST",
-                      headers: { "Content-Type": "application/json" },
-                      body: JSON.stringify({ opportunityId: row.id }),
-                    })
-                  );
-                  setMessage(`Draft quote v${result.version?.version_number ?? ""} saved.`);
-                } catch (error) {
-                  setMessage(error instanceof Error ? error.message : "Could not suggest lines.");
-                }
-              }}
-            >
-              Suggest lines
-            </button>
-            <button type="button" className="btn-outline text-[11px]" onClick={() => void onStage(row.id, "negotiation")}>
-              Negotiate
-            </button>
-            <button type="button" className="btn-outline text-[11px]" onClick={() => void onStage(row.id, "closed_lost")}>
-              Deny
-            </button>
-          </div>
-          {message ? <p className="text-zinc-600">{message}</p> : null}
+      <div className="mt-2 space-y-2 text-xs" onClick={(event) => event.stopPropagation()}>
+        <div className="flex gap-1.5">
+          <button
+            type="button"
+            className="btn-outline min-w-0 flex-1 whitespace-nowrap px-2 py-1 text-[11px]"
+            disabled={saving || !previousPhase}
+            onClick={() => void shiftPhase(previousPhase)}
+          >
+            Previous
+          </button>
+          <button
+            type="button"
+            className="btn-outline min-w-0 flex-1 whitespace-nowrap px-2 py-1 text-[11px]"
+            disabled={openingPayment}
+            onClick={() => void openCardPayment()}
+          >
+            {openingPayment ? "Opening…" : "Payment"}
+          </button>
+          <button
+            type="button"
+            className="btn-outline min-w-0 flex-1 whitespace-nowrap px-2 py-1 text-[11px]"
+            disabled={saving || !nextPhase}
+            onClick={() => void shiftPhase(nextPhase)}
+          >
+            Next
+          </button>
         </div>
-      ) : null}
+        {paying && payRecordId ? (
+          <AdminPaymentControls
+            key={`${payRecordId}-${balanceDue}`}
+            recordId={payRecordId}
+            invoiceLabel={details.title || details.name || "Job"}
+            balanceDue={balanceDue ?? 0}
+            compact
+            onApplied={async () => {
+              const next = await projectPayTarget(row.id);
+              const paid = (balanceDue ?? 0) - (next?.balanceDue ?? 0);
+              if (paid > 0.009) {
+                await recordWalletCollection(row.id, paid, "Job payment");
+              }
+              setBalanceDue(next?.balanceDue ?? 0);
+            }}
+          />
+        ) : null}
+        {message ? <p className="text-zinc-600">{message}</p> : null}
+      </div>
         </div>
       ) : null}
       {deleteStep && typeof document !== "undefined"
@@ -2401,6 +2772,7 @@ function LeadOverlay({
   const [checks, setChecks] = useState(initial.checks);
   const [tasks, setTasks] = useState(initial.tasks);
   const [agent, setAgent] = useState(initial.agent);
+  const [assignees, setAssignees] = useState<Array<{ id: string; name: string; role: string }>>([]);
   const [files, setFiles] = useState(initial.files);
   const [moving, setMoving] = useState(false);
   const [drafting, setDrafting] = useState(false);
@@ -2425,6 +2797,34 @@ function LeadOverlay({
   const done = new Set(checks[column.id] ?? []);
   const ready = items.every((item) => done.has(item.id));
   const details = jobDraft(row);
+
+  useEffect(() => {
+    let stop = false;
+    void Promise.all([
+      fetch("/api/admin/team").then((response) => (response.ok ? response.json() : null)),
+      fetch("/api/admin/account").then((response) => (response.ok ? response.json() : null)),
+    ]).then(([team, account]) => {
+      if (stop) return;
+      const members = Array.isArray(team?.members) ? team.members : [];
+      const people = members.flatMap((member: { id?: unknown; name?: unknown; email?: unknown; role?: unknown }) => {
+        const role = String(member.role ?? "");
+        const name = String(member.name ?? "").trim();
+        if ((role !== "admin" && role !== "agent") || !name) return [];
+        return [{ id: String(member.id ?? name), name, role, email: String(member.email ?? "").trim().toLowerCase() }];
+      });
+      const settings = account?.settings as { displayName?: string; email?: string } | undefined;
+      const masterName = settings?.displayName?.trim() || "";
+      const masterEmail = settings?.email?.trim().toLowerCase() || "";
+      const listed = people.some((person) => person.name === masterName || (masterEmail !== "" && person.email === masterEmail));
+      if (masterName && !listed) people.unshift({ id: "master", name: masterName, role: "master", email: masterEmail });
+      const rank = (role: string) => (role === "master" ? 0 : role === "admin" ? 1 : 2);
+      people.sort((a, b) => rank(a.role) - rank(b.role) || a.name.localeCompare(b.name));
+      setAssignees(people.map(({ id, name, role }) => ({ id, name, role })));
+    }).catch(() => undefined);
+    return () => {
+      stop = true;
+    };
+  }, []);
 
   useEffect(() => {
     let stop = false;
@@ -2786,22 +3186,57 @@ function LeadOverlay({
             </div>
             <label className="rounded-xl border border-zinc-200 px-4 py-3 text-sm">
               <span className="text-[11px] font-semibold uppercase tracking-[0.12em] text-zinc-500">Agent</span>
-              <input
+              <select
                 value={agent}
-                onChange={(event) => setAgent(event.target.value)}
-                onBlur={() => {
-                void persist({ checks, tasks, agent, files }).catch((error: unknown) => {
-                  setNote(error instanceof Error ? error.message : "Could not save the agent.");
-                });
+                onChange={(event) => {
+                  const next = event.target.value;
+                  setAgent(next);
+                  void persist({ checks, tasks, agent: next, files }).catch((error: unknown) => {
+                    setNote(error instanceof Error ? error.message : "Could not save the agent.");
+                  });
                 }}
-                placeholder="Assign an agent"
-                className="field mt-2"
-              />
+                className="select-field mt-2"
+                aria-label="Assign an agent"
+              >
+                <option value="">Assign an agent</option>
+                {agent && !assignees.some((person) => person.name === agent) ? (
+                  <option value={agent}>{agent}</option>
+                ) : null}
+                {[
+                  { label: "Admin", roles: ["master", "admin"] },
+                  { label: "Agent", roles: ["agent"] },
+                ].map((group) => {
+                  const people = assignees.filter((person) => group.roles.includes(person.role));
+                  if (!people.length) return null;
+                  return (
+                    <optgroup key={group.label} label={group.label}>
+                      {people.map((person) => (
+                        <option key={person.id} value={person.name}>
+                          {person.name} · {person.role}
+                        </option>
+                      ))}
+                    </optgroup>
+                  );
+                })}
+              </select>
             </label>
           </section>
 
           <section>
-            <h3 className="text-sm font-semibold text-zinc-900">Job details</h3>
+            <div className="flex items-center justify-between gap-3">
+              <h3 className="text-sm font-semibold text-zinc-900">Job details</h3>
+              <button
+                type="button"
+                className="inline-flex h-8 w-8 items-center justify-center rounded-md text-zinc-500 hover:bg-zinc-100 hover:text-zinc-900"
+                aria-label={`Edit ${details.name || details.title || "lead"}`}
+                onClick={() => {
+                  setJobEdit(jobDraft(row));
+                  setEditingJob((value) => !value);
+                }}
+              >
+                <AdminIcon name="pencil" size={14} />
+              </button>
+            </div>
             {editingJob ? (
               <form
                 className="mt-2 grid gap-3 rounded-xl border border-zinc-200 px-4 py-3 sm:grid-cols-2"
@@ -2901,6 +3336,7 @@ function LeadOverlay({
               </ul>
             )}
           </section>
+          <StorageAttachmentPanel entityType="lead" entityId={row.id} title="Stored files" />
           {note ? <p className="text-sm text-rose-700">{note}</p> : null}
         </div>
       </div>

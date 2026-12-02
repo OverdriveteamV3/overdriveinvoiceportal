@@ -96,6 +96,9 @@ export async function POST(request: Request, { params }: Params) {
         files: body.files,
         column: Object.prototype.hasOwnProperty.call(body, "column") ? String(body.column ?? "") : undefined,
         note: Object.prototype.hasOwnProperty.call(body, "note") ? String(body.note ?? "") : undefined,
+        temperatureF: Object.prototype.hasOwnProperty.call(body, "temperatureF")
+          ? Number(body.temperatureF)
+          : undefined,
       });
     } else if (body.action === "task") {
       const task = String(body.body ?? "").trim();

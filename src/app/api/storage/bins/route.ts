@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { requireStorageScope } from "@/lib/storage/storage-auth";
 import { getBinSummaries, getDatabaseStats, getRecordsByBin } from "@/lib/storage/internalDatabase";
-import { closedJobOpportunityIds, ensureApprovedJobQuotes } from "@/lib/crm/db";
+import { closedJobOpportunityIds, ensureApprovedJobQuotes, promoteFinishedJobQuotes } from "@/lib/crm/db";
 import { isQuoteForClosedJob } from "@/lib/document-list-meta";
 
 export async function GET() {
@@ -9,6 +9,7 @@ export async function GET() {
   if (scopeResult instanceof NextResponse) return scopeResult;
 
   await ensureApprovedJobQuotes(scopeResult.profileId).catch(() => undefined);
+  await promoteFinishedJobQuotes(scopeResult.profileId).catch(() => undefined);
   const [bins, stats, quotes, closedJobs] = await Promise.all([
     getBinSummaries(scopeResult),
     getDatabaseStats(scopeResult),

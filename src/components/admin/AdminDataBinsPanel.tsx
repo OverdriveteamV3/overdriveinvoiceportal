@@ -16,6 +16,7 @@ import AdminHeader from "@/components/admin/AdminHeader";
 import AdminIcon from "@/components/admin/AdminIcons";
 import AdminSidebar from "@/components/admin/AdminSidebar";
 import AdminCrmPanel from "@/components/admin/AdminCrmPanel";
+import StorageCloudPage from "@/components/storage/StorageCloudPage";
 import AdminTeamPanel from "@/components/admin/AdminTeamPanel";
 import {
   adminReturnHref,
@@ -56,6 +57,30 @@ import {
   storeAdminReturnPath,
 } from "@/lib/storage/dbClient";
 
+function pipelineHeat(intake: unknown): number {
+  const raw = intake && typeof intake === "object" ? (intake as { temperatureF?: unknown }).temperatureF : undefined;
+  const next = raw === undefined || raw === null || raw === "" ? 66 : Math.round(Number(raw));
+  if (!Number.isFinite(next)) return 66;
+  return Math.min(100, Math.max(32, next));
+}
+
+function heatChipStyle(fahrenheit: number): { background: string; borderColor: string } {
+  const t = (fahrenheit - 32) / 68;
+  const stop = t < 0.5 ? 0 : 1;
+  const amount = stop === 0 ? t / 0.5 : (t - 0.5) / 0.5;
+  const mix = (from: number, to: number) => Math.round(from + (to - from) * amount);
+  const background = stop === 0
+    ? [mix(219, 254), mix(234, 249), mix(254, 195)]
+    : [mix(254, 254), mix(249, 226), mix(195, 226)];
+  const border = stop === 0
+    ? [mix(147, 253), mix(197, 224), mix(253, 71)]
+    : [mix(253, 252), mix(224, 165), mix(71, 165)];
+  return {
+    background: `rgb(${background.join(", ")})`,
+    borderColor: `rgb(${border.join(", ")})`,
+  };
+}
+
 type AdminDataBinsPanelProps = {
   initialBins: BinSummary[];
   initialRecords: StoredRecord[];
@@ -86,12 +111,14 @@ export default function AdminDataBinsPanel({
   const [deletingDocumentId, setDeletingDocumentId] = useState<string | null>(
     null
   );
+  const [pendingDelete, setPendingDelete] = useState<StoredRecord | null>(null);
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [documentFilter, setDocumentFilter] =
     useState<DocumentStatusFilter>("all");
   const [lostOpportunityIds, setLostOpportunityIds] = useState<Set<string>>(
     () => new Set()
   );
+  const [quoteHeat, setQuoteHeat] = useState<Record<string, number>>({});
   const [lostReload, setLostReload] = useState(0);
   const [returningId, setReturningId] = useState<string | null>(null);
 
@@ -106,9 +133,10 @@ export default function AdminDataBinsPanel({
     let stop = false;
     void fetch("/api/crm/opportunities", { cache: "no-store" })
       .then((response) => (response.ok ? response.json() : null))
-      .then((body: { opportunities?: Array<{ id?: string; stage?: string }> } | null) => {
+      .then((body: { opportunities?: Array<{ id?: string; stage?: string; intake?: unknown }> } | null) => {
         if (stop || !body) return;
         const ids = new Set<string>();
+        const heats: Record<string, number> = {};
         for (const row of body.opportunities ?? []) {
           const life = String((row as { lifecycle?: string }).lifecycle ?? "");
           const closed =
@@ -117,11 +145,16 @@ export default function AdminDataBinsPanel({
             life === "denied" ||
             life === "declined_by_client";
           if (closed && row.id) ids.add(row.id);
+          if (row.id) heats[row.id] = pipelineHeat(row.intake);
         }
         setLostOpportunityIds(ids);
+        setQuoteHeat(heats);
       })
       .catch(() => {
-        if (!stop) setLostOpportunityIds(new Set());
+        if (!stop) {
+          setLostOpportunityIds(new Set());
+          setQuoteHeat({});
+        }
       });
     return () => {
       stop = true;
@@ -259,6 +292,15 @@ export default function AdminDataBinsPanel({
     handleSelectIntegrations();
   };
 
+  const handleSelectStorage = (cloud = false) => {
+    const next = cloud ? "storageCloud" : "storage";
+    setActiveView(next);
+    setExpandedId(null);
+    setSelectedDocument(null);
+    setMessage(null);
+    router.replace(adminViewPath(next));
+  };
+
   const handleSelectTeam = () => {
     const origin: AdminReturnFrom | null =
       activeView === "team"
@@ -302,12 +344,6 @@ export default function AdminDataBinsPanel({
   };
 
   const handleDocumentQuickDelete = async (record: StoredRecord) => {
-    if (
-      !window.confirm(`Delete "${record.label}" from the internal database?`)
-    ) {
-      return;
-    }
-
     setDeletingDocumentId(record.id);
     setMessage(null);
     try {
@@ -315,6 +351,7 @@ export default function AdminDataBinsPanel({
       if (selectedDocument?.id === record.id) {
         setSelectedDocument(null);
       }
+      setPendingDelete(null);
       await refresh();
     } catch {
       setMessage("Failed to delete record.");
@@ -380,6 +417,8 @@ export default function AdminDataBinsPanel({
       </span>
     ) : activeView === "team" ? (
       "Team"
+    ) : activeView === "storage" || activeView === "storageCloud" ? (
+      "Storage Cloud"
     ) : (
       crmNav?.label ?? "Workspace"
     );
@@ -393,9 +432,11 @@ export default function AdminDataBinsPanel({
           ? DATA_BINS[activeView].description
           : activeView === "team"
             ? ""
-            : crmNav?.description ?? "";
+            : activeView === "storage" || activeView === "storageCloud"
+              ? "Manage, monitor and control storage across the Overdrive IO platform."
+              : crmNav?.description ?? "";
 
-  const showPanelHeader = activeView !== "home";
+  const showPanelHeader = activeView !== "home" && activeView !== "storage" && activeView !== "storageCloud";
 
   return (
     <div className="admin-shell">
@@ -419,6 +460,7 @@ export default function AdminDataBinsPanel({
           onSelectIntegrations: handleSelectIntegrationsFromSidebar,
           onSelectCrm: handleSelectCrm,
           onSelectTeam: handleSelectTeam,
+          onSelectStorage: () => handleSelectStorage(true),
         }}
       />
 
@@ -431,6 +473,7 @@ export default function AdminDataBinsPanel({
           onSelectIntegrations={handleSelectIntegrationsFromSidebar}
           onSelectCrm={handleSelectCrm}
           onSelectTeam={handleSelectTeam}
+          onSelectStorage={() => handleSelectStorage(true)}
         />
 
         <main className="admin-shell-main">
@@ -532,6 +575,8 @@ export default function AdminDataBinsPanel({
             <AdminCrmPanel view={activeView} />
           ) : activeView === "team" ? (
             <AdminTeamPanel />
+          ) : activeView === "storage" || activeView === "storageCloud" ? (
+            <StorageCloudPage mode="cloud" />
           ) : (
             <div
               className={
@@ -581,6 +626,8 @@ export default function AdminDataBinsPanel({
                 <ul className="space-y-2">
                   {filteredDocumentRecords.map((record) => {
                     const rowMeta = getDocumentListRowMeta(record, lostOpportunityIds);
+                    const opportunityId = opportunityIdFromRecord(record);
+                    const heat = record.binId === "quotes" && opportunityId ? quoteHeat[opportunityId] : undefined;
                     const iconName = activityIconName(
                       record.binId === "quotes"
                         ? "Quote"
@@ -612,6 +659,14 @@ export default function AdminDataBinsPanel({
                               {rowMeta.metaLine}
                             </span>
                           </span>
+                          {heat !== undefined ? (
+                            <span
+                              className="shrink-0 rounded-full border px-2 py-0.5 text-[11px] font-semibold tabular-nums text-zinc-900"
+                              style={heatChipStyle(heat)}
+                            >
+                              {heat}°F
+                            </span>
+                          ) : null}
                           <span className={statusTabClass(rowMeta.status)}>
                             {rowMeta.status}
                           </span>
@@ -653,7 +708,7 @@ export default function AdminDataBinsPanel({
                         ) : null}
                         <button
                           type="button"
-                          onClick={() => void handleDocumentQuickDelete(record)}
+                          onClick={() => setPendingDelete(record)}
                           disabled={deletingDocumentId === record.id}
                           className="mr-2 shrink-0 rounded-lg p-2 text-zinc-400 transition hover:bg-red-50 hover:text-red-600 disabled:opacity-40"
                           aria-label={`Delete ${record.label}`}
@@ -712,6 +767,48 @@ export default function AdminDataBinsPanel({
           )}
         </main>
       </div>
+      {pendingDelete ? (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-zinc-900/40 p-4"
+          onClick={() => {
+            if (!deletingDocumentId) setPendingDelete(null);
+          }}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="delete-record-title"
+            className="w-full max-w-md rounded-xl border border-zinc-200 bg-white p-6 shadow-xl"
+            onClick={(event) => event.stopPropagation()}
+          >
+            <h2 id="delete-record-title" className="text-base font-semibold text-zinc-900">
+              Delete this record?
+            </h2>
+            <p className="mt-2 text-sm leading-6 text-zinc-600">
+              Deleting “{pendingDelete.label}” removes it from the platform and the client portal.
+            </p>
+            {message ? <p className="mt-3 text-sm text-red-700">{message}</p> : null}
+            <div className="mt-5 flex justify-end gap-2">
+              <button
+                type="button"
+                className="btn-outline text-sm"
+                disabled={Boolean(deletingDocumentId)}
+                onClick={() => setPendingDelete(null)}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="inline-flex items-center justify-center rounded-md bg-red-600 px-4 py-2 text-[13px] font-medium text-white hover:bg-red-700 disabled:opacity-50"
+                disabled={Boolean(deletingDocumentId)}
+                onClick={() => void handleDocumentQuickDelete(pendingDelete)}
+              >
+                {deletingDocumentId ? "Deleting…" : "Delete"}
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
     </div>
   );
 }

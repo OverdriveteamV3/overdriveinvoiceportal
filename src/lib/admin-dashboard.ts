@@ -1,7 +1,6 @@
 import {
   calculateDraftTotals,
   formatMoney,
-  getTodayDate,
   type DraftState,
 } from "@/lib/drafts";
 import {
@@ -243,11 +242,9 @@ export async function getAdminDashboardStats(
 ): Promise<AdminDashboardStats> {
   const db = await readDatabase();
   const records = db.records.filter((record) => belongsToScope(record, scope));
-  const today = getTodayDate();
   const thirtyDaysAgo = new Date();
   thirtyDaysAgo.setDate(thirtyDaysAgo.getDate() - 30);
 
-  const invoiceStates = bestStatesByDocId(records, "Invoice");
   const quoteStates = bestStatesByDocId(records, "Quote");
 
   let openInvoices = 0;
@@ -256,19 +253,20 @@ export async function getAdminDashboardStats(
   let openBalance = 0;
   let closedBalance = 0;
   let overdueBalance = 0;
-  for (const state of invoiceStates.values()) {
-    const totals = calculateDraftTotals(state);
-
-    if (totals.balanceDue > 0.01) {
-      openInvoices++;
-      openBalance += totals.balanceDue;
-      if (state.client.dueDate && state.client.dueDate < today) {
-        overdueInvoices++;
-        overdueBalance += totals.balanceDue;
-      }
-    } else {
-      closedInvoices++;
-      closedBalance += totals.grandTotal;
+  for (const record of records) {
+    if (record.binId !== "documents") continue;
+    const row = getDocumentListRowMeta(record);
+    if (row.status === "Overdue") {
+      openInvoices += 1;
+      overdueInvoices += 1;
+      openBalance += row.balanceDue;
+      overdueBalance += row.balanceDue;
+    } else if (row.status === "Open") {
+      openInvoices += 1;
+      openBalance += row.balanceDue;
+    } else if (row.status === "Closed") {
+      closedInvoices += 1;
+      closedBalance += row.grandTotal;
     }
   }
 
@@ -316,19 +314,17 @@ export async function getAdminDashboardStats(
     .map(buildActivityFromRecord);
 
   return {
-    openInvoices: crm ? crm.openInvoiceCount : openInvoices,
-    closedInvoices: crm ? crm.closedInvoiceCount : closedInvoices,
-    overdueInvoices: crm ? crm.overdueInvoiceCount : overdueInvoices,
-    openBalance: crm ? dollars(crm.outstandingCents) : openBalance,
-    closedBalance: crm ? dollars(crm.closedCents) : closedBalance,
-    overdueBalance: crm ? dollars(crm.overdueCents) : overdueBalance,
+    openInvoices,
+    closedInvoices,
+    overdueInvoices,
+    openBalance,
+    closedBalance,
+    overdueBalance,
     totalQuotes: crm ? crm.quoteCount : quoteStates.size,
-    totalInvoices: crm
-      ? crm.openInvoiceCount + crm.closedInvoiceCount
-      : invoiceStates.size,
+    totalInvoices: openInvoices + closedInvoices,
     newClients,
     totalClients: clientRecords.length,
-    outstandingBalance: crm ? dollars(crm.outstandingCents) : openBalance,
+    outstandingBalance: openBalance,
     quotePipeline: crm ? dollars(crm.quotePipelineCents) : quotePipeline,
     activeDrafts,
     draftsTotal,

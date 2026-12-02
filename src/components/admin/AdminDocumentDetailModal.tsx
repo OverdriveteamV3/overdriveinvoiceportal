@@ -354,8 +354,8 @@ export default function AdminDocumentDetailModal({
 
   const modal = (
     <div
-      className={`fixed inset-0 flex items-center justify-center bg-black/40 p-4 ${
-        stacked ? "z-[100]" : "z-50"
+      className={`fixed inset-0 flex items-start justify-center overflow-y-auto bg-black/40 px-4 pt-28 pb-4 ${
+        stacked ? "z-[100]" : "z-[80]"
       }`}
       onClick={() => {
         if (!busy) onClose();
@@ -365,7 +365,7 @@ export default function AdminDocumentDetailModal({
         role="dialog"
         aria-modal="true"
         aria-labelledby="document-detail-title"
-        className="flex max-h-[90vh] w-full max-w-lg flex-col overflow-hidden rounded-xl border border-zinc-200 bg-white shadow-xl"
+        className="flex max-h-[calc(100dvh-8rem)] w-full max-w-lg flex-col overflow-hidden rounded-xl border border-zinc-200 bg-white shadow-xl"
         onClick={(event) => event.stopPropagation()}
       >
         <div className="border-b border-zinc-100 bg-zinc-50/80 px-6 py-5">
@@ -597,9 +597,6 @@ export default function AdminDocumentDetailModal({
     </div>
   );
 
-  if (stacked && typeof document !== "undefined") {
-    return createPortal(modal, document.body);
-  }
-
-  return modal;
+  if (typeof document === "undefined") return null;
+  return createPortal(modal, document.body);
 }

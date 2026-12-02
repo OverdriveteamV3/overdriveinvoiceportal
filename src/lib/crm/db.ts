@@ -14,7 +14,7 @@ import {
 import { lifecycleForSalesStage } from "@/lib/crm/pipeline-map";
 import { canCloseWon, isOpenPipelineStage, isSalesStage, type SalesStage } from "@/lib/crm/stages";
 import { draftStateToSyncRecords } from "@/lib/storage/dbClient";
-import { bulkUpsertRecords, getRecordsByBin } from "@/lib/storage/internalDatabase";
+import { bulkUpsertRecords, deletedDocumentOpportunityIds, getDeletedRecords, getRecordsByBin, promoteQuotesToInvoices } from "@/lib/storage/internalDatabase";
 import { storageScopeFromProfileId } from "@/lib/storage/storage-auth";
 
 export function crmClient() {
@@ -66,6 +66,11 @@ export async function listOpportunities(profileId: string) {
   return data ?? [];
 }
 
+function clampTemperature(value: number) {
+  if (!Number.isFinite(value)) return 66;
+  return Math.min(100, Math.max(32, Math.round(value)));
+}
+
 export async function createOpportunity(input: {
   profileId: string;
   actor: string;
@@ -86,6 +91,7 @@ export async function createOpportunity(input: {
   estimatedValueCents?: number;
   nextAction?: string;
   followUpOn?: string | null;
+  temperatureF?: number;
 }) {
   const supabase = crmClient();
   const email = (input.email ?? "").trim().toLowerCase();
@@ -149,6 +155,13 @@ export async function createOpportunity(input: {
     .single();
   if (error || !opportunity) throw new Error(error?.message ?? "Opportunity was not created.");
 
+  if (input.temperatureF !== undefined) {
+    await supabase
+      .from("opportunities")
+      .update({ intake: { temperatureF: clampTemperature(input.temperatureF) } })
+      .eq("id", opportunity.id);
+  }
+
   await supabase.from("opportunity_stage_events").insert({
     opportunity_id: opportunity.id,
     actor: input.actor,
@@ -172,7 +185,56 @@ export async function createOpportunity(input: {
     summary: { source: input.source, possibleDuplicate },
   });
 
+  await ensureDirectoryClient({
+    profileId: input.profileId,
+    clientId: client.id as string,
+    displayName: input.displayName,
+    companyName: input.companyName,
+    email: input.email,
+    phone: input.phone,
+    website: input.website,
+  }).catch(() => undefined);
+
   return { opportunityId: opportunity.id as string, clientId: client.id as string, possibleDuplicate };
+}
+
+async function ensureDirectoryClient(input: {
+  profileId: string;
+  clientId: string;
+  displayName: string;
+  companyName?: string;
+  email?: string;
+  phone?: string;
+  website?: string;
+}) {
+  const { getRecordsByBin, upsertRecord } = await import("@/lib/storage/internalDatabase");
+  const { storageScopeFromProfileId } = await import("@/lib/storage/storage-auth");
+  const scope = storageScopeFromProfileId(input.profileId);
+  const name = input.displayName.trim();
+  const email = (input.email ?? "").trim().toLowerCase();
+  const records = await getRecordsByBin(scope, "clients");
+  const exists = records.some((record) => {
+    if (record.data.catalog !== true && record.id.startsWith("client-") && (record.data.documentId || record.data.draftId)) return false;
+    const recordEmail = String(record.data.email ?? "").trim().toLowerCase();
+    const recordName = String(record.data.clientName ?? "").trim().toLowerCase();
+    return (email !== "" && recordEmail === email) || (name !== "" && recordName === name.toLowerCase());
+  });
+  if (exists) return;
+  await upsertRecord(scope, {
+    id: `client-catalog-${input.clientId}`,
+    binId: "clients",
+    label: name,
+    source: "invoice-app",
+    data: {
+      clientName: name,
+      companyName: input.companyName?.trim() ?? "",
+      email: input.email?.trim() ?? "",
+      phone: input.phone?.trim() ?? "",
+      url: input.website?.trim() ?? "",
+      catalog: true,
+      crmClientId: input.clientId,
+    },
+  });
 }
 
 export async function decideSubmission(input: {
@@ -294,9 +356,19 @@ export async function ensureApprovedJobQuotes(profileId: string) {
     .in("stage", [...APPROVED_JOB_STAGES])
     .is("archived_at", null);
   if (error) throw new Error(error.message);
-  const records = await getRecordsByBin(storageScopeFromProfileId(profileId), "quotes");
+  const scope = storageScopeFromProfileId(profileId);
+  const [records, deleted] = await Promise.all([
+    getRecordsByBin(scope, "quotes"),
+    getDeletedRecords(scope),
+  ]);
+  const deletedQuoteIds = new Set(
+    deleted
+      .filter((entry) => entry.record.binId === "quotes")
+      .map((entry) => entry.record.id)
+  );
   for (const row of data ?? []) {
     const id = String(row.id);
+    if (deletedQuoteIds.has(`quote-${id}`)) continue;
     const record = records.find((item) => item.id === `quote-${id}`);
     if (!record) {
       await saveApprovedJobQuote(id, profileId);
@@ -324,10 +396,13 @@ export async function listClientDecisionNotes(email: string) {
 
   const { data: opportunities, error: opportunityError } = await supabase
     .from("opportunities")
-    .select("id")
+    .select("id, archived_at")
     .in("client_id", clientIds);
   if (opportunityError) throw new Error(opportunityError.message);
-  const opportunityIds = (opportunities ?? []).map((row) => row.id as string);
+  const removedJobs = await deletedDocumentOpportunityIds();
+  const opportunityIds = (opportunities ?? [])
+    .filter((row) => !row.archived_at && !removedJobs.has(String(row.id)))
+    .map((row) => row.id as string);
   if (opportunityIds.length === 0) return [];
 
   const { data: notes, error: noteError } = await supabase
@@ -453,10 +528,12 @@ export async function listPortalQuotes(input: {
   ]);
   if (owned.error) throw new Error(owned.error.message);
   if (emailed.error) throw new Error(emailed.error.message);
+  const removedJobs = await deletedDocumentOpportunityIds();
   const rows = new Map<string, QuoteOpportunityRow>();
   for (const row of [...(owned.data ?? []), ...(emailed.data ?? [])]) {
     const lifecycle = String(row.lifecycle ?? "");
     const stage = String(row.stage ?? "");
+    if (removedJobs.has(String(row.id))) continue;
     if (lifecycle === "draft") continue;
     const pending = PENDING_LIFECYCLES.has(lifecycle);
     const decided = (QUOTE_DECISION_STAGES as readonly string[]).includes(stage);
@@ -629,26 +706,12 @@ export async function setOpportunityStage(input: {
   const supabase = crmClient();
   const { data: row, error } = await supabase
     .from("opportunities")
-    .select("id, lifecycle, intake")
+    .select("id, lifecycle")
     .eq("id", input.opportunityId)
     .eq("profile_id", input.profileId)
     .maybeSingle();
   if (error) throw new Error(error.message);
   if (!row) throw new Error("Opportunity not found.");
-  const intake = row.intake as Record<string, unknown> | null;
-  const hasIntake = Boolean(intake && Object.keys(intake).length > 0);
-  if (input.stage === "quote_sent" && hasIntake) {
-    const { data: stack, error: stackError } = await supabase
-      .from("stack_requirements")
-      .select("id")
-      .eq("opportunity_id", input.opportunityId)
-      .not("acknowledged_at", "is", null)
-      .limit(1);
-    if (stackError) throw new Error(stackError.message);
-    if (!stack?.length) {
-      throw new Error("Acknowledge the required stack before sending the quote.");
-    }
-  }
   const { error: rpcError } = await supabase.rpc("crm_set_stage", {
     p_opportunity_id: input.opportunityId,
     p_stage: input.stage,
@@ -728,6 +791,7 @@ export async function savePipelineBoard(input: {
   files?: unknown;
   column?: string;
   note?: string;
+  temperatureF?: number;
 }) {
   const supabase = crmClient();
   const { data: row, error } = await supabase
@@ -783,12 +847,9 @@ export async function savePipelineBoard(input: {
         return [{ name, size: Math.max(0, Number(file.size) || 0) }];
       })
     : [];
-  const { error: updateError } = await supabase
-    .from("opportunities")
-    .update({
-      intake: {
-        ...intake,
-        pipeline: {
+  const nextIntake: Record<string, unknown> = {
+    ...intake,
+    pipeline: {
           checks,
           tasks,
           agent: String(agentSource ?? "").trim().slice(0, 80),
@@ -798,8 +859,11 @@ export async function savePipelineBoard(input: {
             : {}),
           ...(note ? { note } : {}),
         },
-      },
-    })
+  };
+  if (input.temperatureF !== undefined) nextIntake.temperatureF = clampTemperature(input.temperatureF);
+  const { error: updateError } = await supabase
+    .from("opportunities")
+    .update({ intake: nextIntake })
     .eq("id", input.opportunityId)
     .eq("profile_id", input.profileId);
   if (updateError) throw new Error(updateError.message);
@@ -1587,6 +1651,24 @@ export async function platformMoney(profileId: string): Promise<PlatformMoney> {
 }
 
 const QUOTE_HIDDEN_LIFECYCLES = new Set(["cancelled", "denied", "declined_by_client"]);
+
+export async function wonOpportunityIds(profileId: string): Promise<Set<string>> {
+  if (!isCrmEnabled() || !getSupabaseAdmin()) return new Set();
+  const supabase = crmClient();
+  const { data, error } = await supabase
+    .from("opportunities")
+    .select("id, stage")
+    .eq("profile_id", profileId)
+    .in("stage", ["accepted_pending", "closed_won"])
+    .is("archived_at", null);
+  if (error) throw new Error(error.message);
+  return new Set((data ?? []).map((row) => String(row.id)));
+}
+
+export async function promoteFinishedJobQuotes(profileId: string): Promise<void> {
+  const won = await wonOpportunityIds(profileId);
+  await promoteQuotesToInvoices(storageScopeFromProfileId(profileId), won);
+}
 
 export async function closedJobOpportunityIds(profileId: string): Promise<Set<string>> {
   if (!isCrmEnabled() || !getSupabaseAdmin()) return new Set();

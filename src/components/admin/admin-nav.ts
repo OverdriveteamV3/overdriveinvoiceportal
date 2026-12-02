@@ -22,7 +22,7 @@ export const CRM_NAV: Array<{ id: CrmView; label: string; description: string }>
   { id: "messages", label: "Messages & Alerts", description: "Support chat and online status" },
 ];
 
-export type AdminView = DataBinId | "integrations" | "home" | CrmView | "team";
+export type AdminView = DataBinId | "integrations" | "home" | CrmView | "team" | "storage" | "storageCloud";
 
 export type AdminNavGroup = {
   title: string;
@@ -45,7 +45,7 @@ export const ADMIN_NAV_GROUPS: AdminNavGroup[] = [
 ];
 
 export function isDataBinView(view: AdminView): view is DataBinId {
-  return view !== "integrations" && view !== "home" && view !== "team" && !isCrmView(view);
+  return view !== "integrations" && view !== "home" && view !== "team" && view !== "storage" && view !== "storageCloud" && !isCrmView(view);
 }
 
 export type DocumentBinId = Extract<DataBinId, "documents" | "quotes" | "drafts">;
@@ -56,7 +56,7 @@ export function isDocumentBin(binId: DataBinId): binId is DocumentBinId {
 
 export function parseAdminView(value: string | undefined): AdminView {
   if (!value) return "home";
-  if (value === "home" || value === "integrations" || value === "team") return value;
+  if (value === "home" || value === "integrations" || value === "team" || value === "storage" || value === "storageCloud") return value;
   if (value === "payments" || value === "budgets") return "wallet";
   if (value === "prospects" || value === "orders") return "home";
   if ((CRM_VIEWS as readonly string[]).includes(value)) return value as CrmView;
@@ -72,7 +72,7 @@ export function parseAdminReturnFrom(
   if (!value) return null;
   if (value === "dashboard" || value === "settings") return value;
   if (value === "home") return "dashboard";
-  if (value === "integrations" || value === "team") return value;
+  if (value === "integrations" || value === "team" || value === "storage" || value === "storageCloud") return value;
   if (value === "payments" || value === "budgets") return "wallet";
   if (value === "prospects" || value === "orders") return "dashboard";
   if ((CRM_VIEWS as readonly string[]).includes(value)) return value as CrmView;
@@ -101,6 +101,8 @@ export function adminReturnLabel(from: AdminReturnFrom): string {
   if (from === "dashboard") return "Dashboard";
   if (from === "integrations") return "Integrations";
   if (from === "team") return "Team";
+  if (from === "storage") return "My Storage";
+  if (from === "storageCloud") return "Storage Cloud";
   if (isCrmView(from)) {
     return CRM_NAV.find((item) => item.id === from)?.label ?? "Workspace";
   }

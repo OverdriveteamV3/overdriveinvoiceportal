@@ -15,6 +15,7 @@ import {
 import { centsFromBudget } from "@/lib/crm/money";
 import { suggestLines, type PricingRule } from "@/lib/quote/pricing";
 import type { DraftState } from "@/lib/drafts";
+import { deletedDocumentOpportunityIds } from "@/lib/storage/internalDatabase";
 
 const POLICY_VERSION = createHash("sha256")
   .update(JSON.stringify(ONBOARDING_SECTIONS))
@@ -45,13 +46,16 @@ export async function listPortalDrafts(portalUserId: string): Promise<PortalQuot
     .is("archived_at", null)
     .order("updated_at", { ascending: false });
   if (error) throw new Error(error.message);
-  return (data ?? []).map((row) => ({
-    id: String(row.id),
-    title: String(row.title ?? "").trim() || "Draft project",
-    service: String(row.service_interest ?? "").trim(),
-    updatedAt: String(row.updated_at ?? ""),
-    step: Number(row.intake_step ?? 0),
-  }));
+  const removedJobs = await deletedDocumentOpportunityIds();
+  return (data ?? [])
+    .filter((row) => !removedJobs.has(String(row.id)))
+    .map((row) => ({
+      id: String(row.id),
+      title: String(row.title ?? "").trim() || "Draft project",
+      service: String(row.service_interest ?? "").trim(),
+      updatedAt: String(row.updated_at ?? ""),
+      step: Number(row.intake_step ?? 0),
+    }));
 }
 
 export async function loadDraft(portalUserId: string, email: string, name: string) {

@@ -17,7 +17,7 @@ import {
   getRecordsByBin,
   getStorageBackend,
 } from "@/lib/storage/internalDatabase";
-import { closedJobOpportunityIds, ensureApprovedJobQuotes } from "@/lib/crm/db";
+import { closedJobOpportunityIds, ensureApprovedJobQuotes, promoteFinishedJobQuotes } from "@/lib/crm/db";
 import { isQuoteForClosedJob, omitClosedJobQuotes } from "@/lib/document-list-meta";
 
 export const metadata = {
@@ -36,6 +36,7 @@ export default async function AdminPage({ searchParams }: AdminPageProps) {
 
   const scope = await getAdminPageStorageScope();
   await ensureApprovedJobQuotes(scope.profileId).catch(() => undefined);
+  await promoteFinishedJobQuotes(scope.profileId).catch(() => undefined);
 
   const [rawBins, loadedRecords, dashboardStats, closedJobs] = await Promise.all([
     getBinSummaries(scope),

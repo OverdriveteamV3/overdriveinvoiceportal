@@ -1,6 +1,7 @@
 import type { Metadata } from "next";
 import { Geist, Geist_Mono } from "next/font/google";
 import { AppInitSync } from "@/components/AppInitSync";
+import { CURSOR_PICKER_SCRIPT } from "@/components/cursor-picker-script";
 import CookieNotice from "@/components/home/CookieNotice";
 import DevPreviewBar from "@/components/home/DevPreviewBar";
 import SupportChat from "@/components/home/SupportChat";
@@ -41,6 +42,9 @@ export default async function RootLayout({
       className={`${geistSans.variable} ${geistMono.variable} h-full antialiased`}
     >
       <body className="min-h-full flex flex-col">
+        {process.env.NODE_ENV !== "production" ? (
+          <script id="cursor-picker-hydration" dangerouslySetInnerHTML={{ __html: CURSOR_PICKER_SCRIPT }} />
+        ) : null}
         <AppInitSync />
         {preview ? <DevPreviewBar /> : null}
         {children}

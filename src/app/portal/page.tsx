@@ -11,6 +11,7 @@ import {
 } from "@/lib/crm/portal-demo-projects";
 import { getLocale } from "@/lib/get-locale";
 import { listPortalDrafts } from "@/lib/quote/store";
+import { deletedDocumentOpportunityIds } from "@/lib/storage/internalDatabase";
 
 export async function generateMetadata() {
   const locale = await getLocale();
@@ -33,6 +34,7 @@ type ProjectRow = {
   orders?:
     | {
         id?: string;
+        opportunity_id?: string | null;
         document_number?: string;
         total_cents?: number;
         currency?: string;
@@ -47,6 +49,7 @@ type ProjectRow = {
       }
     | Array<{
         id?: string;
+        opportunity_id?: string | null;
         document_number?: string;
         total_cents?: number;
         currency?: string;
@@ -107,6 +110,13 @@ function mapProject(row: ProjectRow): PortalProjectCard {
   };
 }
 
+function projectOpportunityId(row: ProjectRow): string | null {
+  const orderRaw = row.orders;
+  const order = Array.isArray(orderRaw) ? orderRaw[0] : orderRaw;
+  const id = order?.opportunity_id;
+  return id ? String(id) : null;
+}
+
 export default async function PortalHome({
   searchParams,
 }: {
@@ -154,7 +164,7 @@ export default async function PortalHome({
     supabase
       .from("portal_memberships")
       .select(
-        "project_id, projects(id, name, created_at, stage, next_action, next_action_due, revision_allowance, rounds_used, order_id, onboarding_items(label, required, state), orders(id, document_number, total_cents, currency, invoices(id, document_number, kind, status, total_cents, currency)))"
+        "project_id, projects(id, name, created_at, stage, next_action, next_action_due, revision_allowance, rounds_used, order_id, onboarding_items(label, required, state), orders(id, opportunity_id, document_number, total_cents, currency, invoices(id, document_number, kind, status, total_cents, currency)))"
       )
       .eq("portal_user_id", account.id),
     listPortalQuotes({ portalUserId: account.id, email: account.email }).catch(() => []),
@@ -162,11 +172,30 @@ export default async function PortalHome({
     listPortalDrafts(account.id).catch(() => []),
   ]);
 
-  const liveProjects = (memberships ?? []).flatMap((row) => {
+  const removedJobs = await deletedDocumentOpportunityIds();
+  const projectRows = (memberships ?? []).flatMap((row) => {
     const linked = (row as { projects?: unknown }).projects;
     const value = Array.isArray(linked) ? linked[0] : linked;
     if (!value || typeof value !== "object" || !("id" in value)) return [];
-    return [mapProject(value as ProjectRow)];
+    return [value as ProjectRow];
+  });
+  const linkedOpportunityIds = projectRows
+    .map(projectOpportunityId)
+    .filter((id): id is string => Boolean(id));
+  const archivedJobs = new Set<string>();
+  if (linkedOpportunityIds.length > 0) {
+    const { data: jobs } = await supabase
+      .from("opportunities")
+      .select("id, archived_at")
+      .in("id", linkedOpportunityIds);
+    for (const job of jobs ?? []) {
+      if (job.archived_at) archivedJobs.add(String(job.id));
+    }
+  }
+  const liveProjects = projectRows.flatMap((row) => {
+    const opportunityId = projectOpportunityId(row);
+    if (opportunityId && (removedJobs.has(opportunityId) || archivedJobs.has(opportunityId))) return [];
+    return [mapProject(row)];
   });
 
   const hasSeededDemos = liveProjects.some((project) => project.demo);

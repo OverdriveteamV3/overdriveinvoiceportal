@@ -964,6 +964,23 @@ export default function AdminSettingsPanel({
 
             {isMasterAdmin ? (
               <section className="admin-settings-card">
+                <Link
+                  href="/admin?view=storageCloud"
+                  className="flex items-center justify-between gap-3"
+                >
+                  <span>
+                    <span className="block text-sm font-semibold text-zinc-900">Storage Cloud</span>
+                    <span className="mt-1 block text-sm text-zinc-500">
+                      Manage, monitor and control storage across the Overdrive IO platform.
+                    </span>
+                  </span>
+                  <AdminIcon name="chevron-right" size={16} />
+                </Link>
+              </section>
+            ) : null}
+
+            {isMasterAdmin ? (
+              <section className="admin-settings-card">
                 <button
                   type="button"
                   onClick={() => setProfilesOpen((open) => !open)}

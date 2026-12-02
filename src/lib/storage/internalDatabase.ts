@@ -15,6 +15,7 @@ import {
 } from "@/lib/client-balances";
 import { isLineItemBinCatalogRecord } from "@/lib/catalog-line-items";
 import { isDirectoryClientRecord } from "@/lib/catalog-clients";
+import { opportunityIdFromRecord } from "@/lib/document-list-meta";
 import {
   belongsToScope,
   recordProfileId,
@@ -177,6 +178,64 @@ export async function upsertRecord(
   return record;
 }
 
+function invoiceDataFromQuote(data: Record<string, unknown>): Record<string, unknown> {
+  const next = { ...data, docType: "Invoice" };
+  if (next.state && typeof next.state === "object") {
+    next.state = { ...(next.state as Record<string, unknown>), docType: "Invoice" };
+  }
+  return next;
+}
+
+export async function promoteQuotesToInvoices(
+  scope: StorageScope,
+  opportunityIds: ReadonlySet<string>
+): Promise<number> {
+  if (opportunityIds.size === 0) return 0;
+  const db = await readDatabase();
+  const now = new Date().toISOString();
+  const kept: StoredRecord[] = [];
+  const promoted: StoredRecord[] = [];
+  let changed = false;
+
+  for (const record of db.records) {
+    const opportunityId = belongsToScope(record, scope) ? opportunityIdFromRecord(record) : null;
+    const finishedQuote =
+      record.binId === "quotes" &&
+      opportunityId !== null &&
+      opportunityIds.has(opportunityId);
+    if (!finishedQuote) {
+      kept.push(record);
+      continue;
+    }
+
+    changed = true;
+    const invoiceId = `doc-${opportunityId}`;
+    const invoiceAlreadyKept = kept.some(
+      (item) => item.id === invoiceId && belongsToScope(item, scope)
+    );
+    if (invoiceAlreadyKept || promoted.some((item) => item.id === invoiceId)) continue;
+
+    const data = invoiceDataFromQuote(record.data);
+    promoted.push({
+      ...record,
+      id: invoiceId,
+      binId: "documents",
+      label: buildRecordLabel("documents", data),
+      data,
+      updatedAt: now,
+    });
+  }
+
+  if (!changed) return 0;
+  const promotedIds = new Set(promoted.map((record) => record.id));
+  db.records = [
+    ...kept.filter((record) => !promotedIds.has(record.id)),
+    ...promoted,
+  ];
+  await writeDatabase(db);
+  return promoted.length;
+}
+
 export async function deleteRecord(
   scope: StorageScope,
   id: string
@@ -200,6 +259,19 @@ export async function deleteRecord(
 
   await writeDatabase(db);
   return true;
+}
+
+export async function deletedDocumentOpportunityIds(): Promise<Set<string>> {
+  const db = await readDatabase();
+  const ids = new Set<string>();
+  for (const entry of db.deletedRecords) {
+    if (entry.record.binId !== "quotes" && entry.record.binId !== "documents" && entry.record.binId !== "drafts") {
+      continue;
+    }
+    const opportunityId = opportunityIdFromRecord(entry.record);
+    if (opportunityId) ids.add(opportunityId);
+  }
+  return ids;
 }
 
 export async function getDeletedRecords(

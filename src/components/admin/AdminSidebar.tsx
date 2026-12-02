@@ -30,6 +30,7 @@ export type AdminSidebarProps = {
   onSelectIntegrations: () => void;
   onSelectCrm?: (view: CrmView) => void;
   onSelectTeam?: () => void;
+  onSelectStorage?: () => void;
   onNavigate?: () => void;
   embedded?: boolean;
 };
@@ -83,6 +84,7 @@ export function AdminSidebarNav({
   onSelectIntegrations,
   onSelectCrm,
   onSelectTeam,
+  onSelectStorage,
   onNavigate,
   embedded = false,
 }: AdminSidebarProps) {
@@ -172,6 +174,13 @@ export function AdminSidebarNav({
             ) : null}
           </div>
         ))}
+        <NavItem
+          active={activeView === "storage" || activeView === "storageCloud"}
+          label="My Storage"
+          description="Manage, monitor and control storage across the Overdrive IO platform."
+          icon="folder-open"
+          onClick={() => navigate(() => onSelectStorage?.())}
+        />
         {CRM_NAV.map((item) => (
           <NavItem
             key={item.id}

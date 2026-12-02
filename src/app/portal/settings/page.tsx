@@ -47,6 +47,10 @@ export default async function PortalSettingsPage({
 
           <nav className="od-portal-nav-list" aria-label="Portal">
             <Link href="/portal">{es ? "Proyectos" : "Projects"}</Link>
+            <Link href="/portal/storage">{es ? "Mis archivos" : "My Storage"}</Link>
+            <Link href="/portal/settings" className="is-active">
+              {es ? "Ajustes" : "Settings"}
+            </Link>
             <Link href="/quote" className="od-portal-start">
               {es ? "Iniciar un proyecto" : "Start a Project"}
             </Link>

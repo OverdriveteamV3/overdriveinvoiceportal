@@ -9,6 +9,7 @@ import { formatCents } from "@/lib/crm/money";
 import { revisionMeter } from "@/lib/crm/revisions";
 import { ONBOARDING_TEMPLATE, onboardingPercent, PROJECT_STAGE_LABELS, type ProjectStage } from "@/lib/crm/stages";
 import { getLocale } from "@/lib/get-locale";
+import { deletedDocumentOpportunityIds } from "@/lib/storage/internalDatabase";
 
 const STAGE_ES: Record<ProjectStage, string> = {
   awaiting_onboarding: "Esperando el inicio",
@@ -100,9 +101,19 @@ export default async function PortalProjectPage({ params }: Params) {
 
   const { data: order } = await supabase
     .from("orders")
-    .select("id, total_cents, currency, document_number")
+    .select("id, opportunity_id, total_cents, currency, document_number")
     .eq("id", project.order_id)
     .maybeSingle();
+  if (order?.opportunity_id) {
+    const removedJobs = await deletedDocumentOpportunityIds();
+    if (removedJobs.has(String(order.opportunity_id))) notFound();
+    const { data: job } = await supabase
+      .from("opportunities")
+      .select("archived_at")
+      .eq("id", order.opportunity_id)
+      .maybeSingle();
+    if (job?.archived_at) notFound();
+  }
 
   const { data: invoices } = order
     ? await supabase

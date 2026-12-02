@@ -499,6 +499,8 @@ export default function PortalDashboard({
               {es ? "Mensajes" : "Messages"}
               {quoteDrafts.length > 0 ? <span className="od-portal-nav-badge">{quoteDrafts.length}</span> : null}
             </button>
+            <Link href="/portal/storage">{es ? "Mis archivos" : "My Storage"}</Link>
+            <Link href="/portal/settings">{es ? "Ajustes" : "Settings"}</Link>
             <Link href="/quote" className="od-portal-start">
               {es ? "Iniciar un proyecto" : "Start a Project"}
             </Link>

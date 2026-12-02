@@ -596,8 +596,136 @@ function QuoteButton({ item }: { item: NewSubmission }) {
   );
 }
 
+type LeadHeat = { id: string; name: string; fahrenheit: number };
+
+const OPEN_LEAD_STAGES = new Set([
+  "new_lead",
+  "qualification",
+  "discovery",
+  "quote_preparation",
+  "quote_sent",
+  "negotiation",
+]);
+
+function clampHeat(value: unknown) {
+  const next = Math.round(Number(value));
+  if (!Number.isFinite(next)) return 66;
+  return Math.min(100, Math.max(32, next));
+}
+
+function heatCell(fahrenheit: number) {
+  const t = (clampHeat(fahrenheit) - 32) / 68;
+  const amount = t < 0.5 ? t / 0.5 : (t - 0.5) / 0.5;
+  const mix = (from: number, to: number) => Math.round(from + (to - from) * amount);
+  const color = t < 0.5
+    ? [mix(147, 253), mix(197, 224), mix(253, 71)]
+    : [mix(253, 252), mix(224, 165), mix(71, 165)];
+  return `rgb(${color.join(", ")})`;
+}
+
+function weatherFor(fahrenheit: number) {
+  if (fahrenheit >= 88) {
+    return {
+      label: "Hot",
+      sky: "border-orange-700 bg-gradient-to-b from-orange-500 to-rose-600",
+    };
+  }
+  if (fahrenheit >= 75) {
+    return {
+      label: "Warm",
+      sky: "border-amber-600 bg-gradient-to-b from-amber-400 to-orange-500",
+    };
+  }
+  if (fahrenheit >= 50) {
+    return {
+      label: "Mild",
+      sky: "border-sky-600 bg-gradient-to-b from-sky-400 to-sky-600",
+    };
+  }
+  return {
+    label: "Cold",
+    sky: "border-blue-800 bg-gradient-to-b from-sky-300 to-blue-700",
+  };
+}
+
+function WeatherMark({ fahrenheit }: { fahrenheit: number }) {
+  if (fahrenheit >= 75) {
+    return (
+      <svg viewBox="0 0 24 24" className="h-7 w-7" aria-hidden="true">
+        <circle cx="12" cy="12" r="4" fill="#f8f959" />
+        <path
+          stroke="#f8f959"
+          strokeWidth="1.6"
+          strokeLinecap="round"
+          d="M12 3.5v2.2M12 18.3v2.2M3.5 12h2.2M18.3 12h2.2M6 6l1.6 1.6M16.4 16.4 18 18M18 6l-1.6 1.6M7.6 16.4 6 18"
+        />
+      </svg>
+    );
+  }
+  if (fahrenheit >= 50) {
+    return (
+      <svg viewBox="0 0 24 24" className="h-7 w-7" aria-hidden="true">
+        <circle cx="8" cy="9" r="3" fill="#f8f959" />
+        <path
+          fill="white"
+          d="M8 16.5h9.2a3.3 3.3 0 0 0 .4-6.6 4.6 4.6 0 0 0-8.8-1.2A3.1 3.1 0 0 0 8 16.5Z"
+        />
+      </svg>
+    );
+  }
+  return (
+    <svg viewBox="0 0 24 24" className="h-7 w-7" aria-hidden="true">
+      <path
+        fill="white"
+        d="M12 3.2 13.1 7l3.8-.2-2.8 2.6 1.1 3.7L12 11.2 8.8 13.1l1.1-3.7L7.1 6.8 10.9 7 12 3.2Zm-4.2 9.2 1 .3.3 1-.3 1-1 .3-1-.3-.3-1 .3-1 1-.3Zm8.4 1.6 1 .3.3 1-.3 1-1 .3-1-.3-.3-1 .3-1 1-.3Z"
+      />
+    </svg>
+  );
+}
+
+function LeadWeatherWidget({ leads }: { leads: LeadHeat[] }) {
+  const average = leads.length
+    ? Math.round(leads.reduce((sum, lead) => sum + lead.fahrenheit, 0) / leads.length)
+    : 66;
+  const weather = weatherFor(average);
+  const cells = leads.slice(0, 12);
+  return (
+    <Link
+      href="/admin?view=pipeline&from=dashboard"
+      className={`flex w-40 shrink-0 flex-col justify-between rounded-lg border px-3 py-3 text-white shadow-[0_8px_20px_rgba(7,128,247,0.18)] ${weather.sky}`}
+      aria-label={`Lead sentiment ${average} degrees Fahrenheit, ${weather.label}`}
+    >
+      <span className="text-[10px] font-semibold uppercase tracking-[0.14em] text-white/80">
+        Lead weather
+      </span>
+      <span className="flex items-center justify-between gap-2">
+        <span className="text-3xl font-bold tabular-nums leading-none">{average}°</span>
+        <WeatherMark fahrenheit={average} />
+      </span>
+      <span className="flex items-end justify-between gap-2">
+        <span className="text-[11px] font-semibold">{weather.label}</span>
+        <span className="flex max-w-[5.5rem] flex-wrap justify-end gap-0.5" aria-hidden="true">
+          {cells.length === 0 ? (
+            <span className="h-2 w-2 rounded-[2px] bg-white/40" />
+          ) : (
+            cells.map((lead) => (
+              <span
+                key={lead.id}
+                title={`${lead.name} ${lead.fahrenheit}°F`}
+                className="h-2 w-2 rounded-[2px]"
+                style={{ backgroundColor: heatCell(lead.fahrenheit) }}
+              />
+            ))
+          )}
+        </span>
+      </span>
+    </Link>
+  );
+}
+
 function NewSubmissionTab({
   submissions,
+  heats,
   open,
   focusId,
   addingId,
@@ -608,6 +736,7 @@ function NewSubmissionTab({
   onDecide,
 }: {
   submissions: NewSubmission[];
+  heats: LeadHeat[];
   open: boolean;
   focusId: string | null;
   addingId: string | null;
@@ -620,11 +749,13 @@ function NewSubmissionTab({
   const count = submissions.length;
   return (
     <div className="sm:col-span-3">
+      <div className="flex items-stretch gap-3">
+      <LeadWeatherWidget leads={heats} />
       <button
         type="button"
         aria-expanded={open}
         onClick={onToggle}
-        className="flex w-full items-center justify-between gap-4 rounded-lg border border-[#0569c9] bg-[#0780f7] px-4 py-4 text-left text-white shadow-[0_8px_20px_rgba(7,128,247,0.28)]"
+        className="flex min-w-0 flex-1 items-center justify-between gap-4 rounded-lg border border-[#0569c9] bg-[#0780f7] px-4 py-4 text-left text-white shadow-[0_8px_20px_rgba(7,128,247,0.28)]"
       >
         <span>
           <span className="text-xs font-semibold uppercase tracking-[0.14em] text-[#f8f959]">
@@ -645,6 +776,7 @@ function NewSubmissionTab({
           {count}
         </span>
       </button>
+      </div>
       {open ? (
         <div className="mt-3 space-y-3">
           {error ? (
@@ -686,6 +818,7 @@ export default function AdminDashboardPanel({
   const searchParams = useSearchParams();
   const requestedId = searchParams.get("submission");
   const [submissions, setSubmissions] = useState<NewSubmission[] | null>(null);
+  const [heats, setHeats] = useState<LeadHeat[]>([]);
   const [panel, setPanel] = useState({ request: requestedId ?? "", open: Boolean(requestedId) });
   const [addingId, setAddingId] = useState<string | null>(null);
   const [submissionError, setSubmissionError] = useState("");
@@ -697,10 +830,21 @@ export default function AdminDashboardPanel({
 
   useEffect(() => {
     let cancelled = false;
-    fetch("/api/crm/overview")
-      .then((response) => (response.ok ? response.json() : null))
-      .then((body) => {
-        if (!cancelled && body) setSubmissions(body.newSubmissions ?? []);
+    Promise.all([
+      fetch("/api/crm/overview").then((response) => (response.ok ? response.json() : null)),
+      fetch("/api/crm/opportunities").then((response) => (response.ok ? response.json() : null)),
+    ])
+      .then(([overview, pipeline]) => {
+        if (cancelled) return;
+        if (overview) setSubmissions(overview.newSubmissions ?? []);
+        const rows = Array.isArray(pipeline?.opportunities) ? pipeline.opportunities : [];
+        setHeats(
+          rows.flatMap((row: { id?: unknown; title?: unknown; stage?: unknown; archived_at?: unknown; intake?: { temperatureF?: unknown }; clients?: { display_name?: unknown } | null }) => {
+            if (row.archived_at || !OPEN_LEAD_STAGES.has(String(row.stage ?? ""))) return [];
+            const name = String(row.clients?.display_name || row.title || "Lead").trim() || "Lead";
+            return [{ id: String(row.id ?? name), name, fahrenheit: clampHeat(row.intake?.temperatureF) }];
+          })
+        );
       })
       .catch(() => undefined);
     return () => {
@@ -766,6 +910,7 @@ export default function AdminDashboardPanel({
         <section ref={submissionPanelRef} className="grid gap-3 sm:grid-cols-3">
           <NewSubmissionTab
             submissions={submissions}
+            heats={heats}
             open={submissionsOpen}
             focusId={requestedId}
             addingId={addingId}
@@ -843,11 +988,11 @@ export default function AdminDashboardPanel({
           accent="amber"
           icon="folder-open"
           label="Open"
-          value={String(stats.wonJobs)}
-          detail={formatMoney(stats.wonTotal)}
-          href="/admin?view=pipeline&from=dashboard"
-          barValue={stats.wonJobs}
-          barMax={Math.max(stats.wonJobs, 1)}
+          value={String(stats.openInvoices)}
+          detail={formatMoney(stats.openBalance)}
+          href="/admin?view=documents&from=dashboard"
+          barValue={stats.openInvoices}
+          barMax={Math.max(invoiceTotal, 1)}
         />
         <MetricCard
           accent="emerald"

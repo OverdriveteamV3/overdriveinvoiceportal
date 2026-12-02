@@ -148,7 +148,25 @@ export default function AdminCrmPanel({ view }: { view: CrmView }) {
       {!loading && view === "pipeline" ? (
         <PipelineBoard
           opportunities={opportunities}
-          onCreate={(body) => post("/api/crm/opportunities", body)}
+          onCreate={async (body) => {
+            setError(null);
+            try {
+              const response = await fetch("/api/crm/opportunities", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify(body),
+              });
+              const data = await response.json().catch(() => ({}));
+              if (!response.ok) throw new Error(typeof data.error === "string" ? data.error : "Request failed.");
+              const opportunityId = String(data.opportunityId ?? "");
+              if (!opportunityId) throw new Error("Lead was not created.");
+              await load(true);
+              return { opportunityId };
+            } catch (postError) {
+              setError(postError instanceof Error ? postError.message : "Request failed.");
+              return null;
+            }
+          }}
           onStage={(id, stage) => post(`/api/crm/opportunities/${id}`, { action: "stage", stage })}
           onSave={(id, draft) =>
             post(`/api/crm/opportunities/${id}`, { action: "update", ...draft })

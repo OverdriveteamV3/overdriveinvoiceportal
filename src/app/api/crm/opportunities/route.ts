@@ -57,6 +57,10 @@ export async function POST(request: Request) {
           : Number(body.estimatedValueCents ?? 0),
       nextAction: body.nextAction,
       followUpOn: body.followUpOn || null,
+      temperatureF:
+        body.temperatureF === undefined || body.temperatureF === ""
+          ? undefined
+          : Number(body.temperatureF),
     });
     return NextResponse.json(created);
   } catch (error) {
