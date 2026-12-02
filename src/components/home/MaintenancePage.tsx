@@ -52,6 +52,12 @@ export default async function MaintenancePage() {
           </span>
         ))}
       </p>
+      <a
+        href="/admin/sign-in"
+        className="mt-8 text-xs font-medium text-zinc-500 underline underline-offset-2 hover:text-zinc-900"
+      >
+        {spanish ? "Acceso de administrador" : "Admin sign in"}
+      </a>
     </main>
   );
 }
