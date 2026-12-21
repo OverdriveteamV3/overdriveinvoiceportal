@@ -39,6 +39,20 @@ export const PIPELINE_TASKS: Record<string, PipelineTask[]> = {
   ],
 };
 
+/** Projects view — one checklist from start through finish (not the sales pipeline). */
+export const PRODUCTION_JOB_TASKS: PipelineTask[] = [
+  { id: "start_handoff", label: "Handoff complete (won job → production)" },
+  { id: "start_email", label: "Client acceptance & payment email sent" },
+  { id: "start_kickoff", label: "Kickoff scheduled" },
+  { id: "start_onboarding", label: "Client onboarding complete" },
+  { id: "build_work", label: "Design & development done" },
+  { id: "build_qa", label: "Internal QA passed" },
+  { id: "review_signoff", label: "Client review signed off" },
+  { id: "finish_launch", label: "Final payment, launch & job closed" },
+];
+
+export const PRODUCTION_JOB_TASK_IDS = new Set(PRODUCTION_JOB_TASKS.map((task) => task.id));
+
 function taskList(value: unknown): PipelineTask[] {
   if (!Array.isArray(value)) return [];
   return value.flatMap((entry) => {

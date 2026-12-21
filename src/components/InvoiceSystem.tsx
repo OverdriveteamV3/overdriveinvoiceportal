@@ -19,10 +19,12 @@ import {
   emptySystemLine,
   type SystemLine,
   createDefaultState,
+  draftHasDocumentBody,
   calculateDraftTotals,
   formatMoney as money,
   generateDocumentNumber,
   getDraft,
+  normalizeDiscountPercent,
   normalizeTaxRate,
   saveDraftToLibrary,
   type ClientInfo,
@@ -51,14 +53,20 @@ import {
 import type { StoredRecord } from "@/lib/storage/dataBins";
 import { downloadPdf as exportPdf } from "@/lib/pdf-export";
 import { sendInvoiceEmail } from "@/lib/invoice-email-html";
+import { dollarsToCents } from "@/lib/crm/money";
 import {
   fetchBinRecords,
   finalizeCompletedInvoice,
   finalizeCompletedQuote,
   clearAdminReturnPath,
+  clearOpenedSubmission,
+  fetchJobLinkedDocument,
+  mergeDraftStates,
   getAdminReturnPath,
   loadOpenedSubmission,
+  notifyStorageChanged,
   syncToInternalDatabase,
+  upsertStorageRecord,
 } from "@/lib/storage/dbClient";
 
 type Toast = { message: string; type: "success" | "error" } | null;
@@ -102,6 +110,8 @@ export default function InvoiceSystem() {
   const draftParam = searchParams.get("draft");
   const docParam = searchParams.get("doc");
   const opportunityId = searchParams.get("opportunity");
+  const isJobDocumentEdit =
+    searchParams.get("edit") === "job" && Boolean(opportunityId);
   const opportunityRef = useRef<string | null>(null);
   const seenOpportunityId = useRef(opportunityId ?? "");
   if (seenOpportunityId.current !== (opportunityId ?? "")) {
@@ -114,7 +124,16 @@ export default function InvoiceSystem() {
     const requestedDocType: DocType | null =
       docParam === "invoice" ? "Invoice" : docParam === "quote" ? "Quote" : null;
     if (requestedDocType) {
-      loadOpenedSubmission();
+      const opened = loadOpenedSubmission();
+      if (opened) {
+        return {
+          state: {
+            ...opened.state,
+            docType: opened.state.docType ?? requestedDocType,
+          },
+          draftId: opened.draftId,
+        };
+      }
       return {
         state: createDefaultState(requestedDocType),
         draftId: null as string | null,
@@ -144,11 +163,9 @@ export default function InvoiceSystem() {
   const [isSendingToPipeline, setIsSendingToPipeline] = useState(false);
   const [portalSendNote, setPortalSendNote] = useState("");
   const [isConverting, setIsConverting] = useState(false);
+  const [isUpdatingJob, setIsUpdatingJob] = useState(false);
   const [showExitPrompt, setShowExitPrompt] = useState(false);
-  const [emailConfigured, setEmailConfigured] = useState<boolean | null>(null);
-  const [emailProductionReady, setEmailProductionReady] = useState<boolean | null>(
-    null
-  );
+  const [emailReady, setEmailReady] = useState<boolean | null>(null);
   const [catalogItems, setCatalogItems] = useState<CatalogLineItem[]>([]);
   const [catalogGroups, setCatalogGroups] = useState<CatalogGroup[]>([]);
   const [stackCatalogItems, setStackCatalogItems] = useState<CatalogLineItem[]>([]);
@@ -160,6 +177,7 @@ export default function InvoiceSystem() {
   const {
     docType,
     taxRate,
+    discountPercent,
     client,
     services,
     laborTitle,
@@ -174,6 +192,38 @@ export default function InvoiceSystem() {
   useEffect(() => {
     setAdminReturnPath(getAdminReturnPath());
   }, []);
+
+  useEffect(() => {
+    const opp = opportunityId?.trim();
+    if (!opp) return;
+
+    let cancelled = false;
+    void fetchJobLinkedDocument(opp).then((resolved) => {
+      if (cancelled) return;
+      const localDraft = getDraft(opp);
+      const serverState = resolved?.state ?? null;
+      const localState = localDraft?.state ?? null;
+      if (!serverState && !localState) return;
+
+      setState((current) => {
+        let merged = current;
+        if (serverState) merged = mergeDraftStates(merged, serverState);
+        if (localState && draftHasDocumentBody(localState)) {
+          merged = mergeDraftStates(merged, localState);
+        }
+        if (!draftHasDocumentBody(merged)) return current;
+        return {
+          ...merged,
+          docType: current.docType || merged.docType,
+        };
+      });
+      setCurrentDraftId((currentId) => resolved?.draftId || localDraft?.id || currentId || opp);
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [opportunityId]);
 
   useEffect(() => {
     if (!toast) return;
@@ -227,10 +277,12 @@ export default function InvoiceSystem() {
     recurringTotal,
     laborTotal,
     subtotal,
+    discountAmount,
     taxAmount,
     grandTotal,
     balanceDue,
   } = useMemo(() => calculateDraftTotals(state), [state]);
+  const displayDiscountPercent = normalizeDiscountPercent(discountPercent);
   const displayTotal = docType === "Invoice" ? balanceDue : grandTotal;
 
   const updateClient = (field: keyof ClientInfo, value: string) => {
@@ -562,6 +614,22 @@ export default function InvoiceSystem() {
 
   const goToDashboard = () => router.push("/admin");
 
+  const leaveInvoicePage = () => {
+    const path = adminReturnPath ?? getAdminReturnPath();
+    clearOpenedSubmission();
+    if (path) {
+      clearAdminReturnPath();
+      setAdminReturnPath(null);
+      router.push(path);
+      return;
+    }
+    if (typeof window !== "undefined" && window.history.length > 1) {
+      router.back();
+      return;
+    }
+    router.push("/admin");
+  };
+
   const syncCurrentToDatabase = async (draftId: string | null) => {
     try {
       await syncToInternalDatabase({
@@ -598,18 +666,11 @@ export default function InvoiceSystem() {
   useEffect(() => {
     fetch("/api/email/status", { cache: "no-store" })
       .then((response) => response.json())
-      .then(
-        (data: {
-          configured?: boolean;
-          productionReady?: boolean;
-        }) => {
-          setEmailConfigured(Boolean(data.configured));
-          setEmailProductionReady(Boolean(data.productionReady));
-        }
-      )
+      .then((data: { ready?: boolean }) => {
+        setEmailReady(Boolean(data.ready));
+      })
       .catch(() => {
-        setEmailConfigured(false);
-        setEmailProductionReady(false);
+        setEmailReady(false);
       });
   }, []);
 
@@ -623,10 +684,10 @@ export default function InvoiceSystem() {
       return;
     }
 
-    if (emailProductionReady === false) {
+    if (emailReady === false) {
       setToast({
         message:
-          "Add SMTP_PASS for admin@overdriveio.com in Vercel — see the setup banner below",
+          "Add SMTP_PASS (Google App Password) for overdriveteam.i7@gmail.com — see the setup banner below",
         type: "error",
       });
       return;
@@ -910,16 +971,53 @@ export default function InvoiceSystem() {
         if (draftId) docIds.add(draftId);
         if (record.id.startsWith("quote-")) docIds.add(record.id.slice("quote-".length));
       }
+      const staleDocIds = [...docIds].filter((id) => id !== targetId);
+      opportunityRef.current = targetId;
+      window.sessionStorage.setItem("overdrive-quote-opportunity", targetId);
+
+      const finalizeForPipeline =
+        state.docType === "Quote" ? finalizeCompletedQuote : finalizeCompletedInvoice;
+      const { draftId: savedId, savedToAdmin } = await finalizeForPipeline(state, targetId);
+      if (!savedToAdmin) {
+        throw new Error("Could not save this document before sending to the pipeline.");
+      }
+      setCurrentDraftId(savedId);
+
+      await linkDocumentToOpportunity(savedId, targetId);
+      await syncJobFromDocument(targetId);
+
+      if (state.docType === "Quote") {
+        const versionResponse = await fetch("/api/crm/quotes", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            opportunityId: targetId,
+            state,
+            legacyRecordId: `quote-${savedId}`,
+          }),
+        });
+        if (!versionResponse.ok) {
+          throw new Error(
+            await errorText(versionResponse, "Job sent, but the CRM quote snapshot failed.")
+          );
+        }
+      }
+
       await Promise.all(
-        [...docIds].map((id) =>
-          fetch(`/api/storage/documents/${encodeURIComponent(id)}`, { method: "DELETE" })
-        )
+        staleDocIds
+          .filter((id) => id !== savedId)
+          .map((id) =>
+            fetch(`/api/storage/documents/${encodeURIComponent(id)}`, {
+              method: "DELETE",
+            })
+          )
       );
 
       setToast({
         message: "Sent to leads on the pipeline.",
         type: "success",
       });
+      leaveInvoicePage();
     } catch (error) {
       setToast({
         message: error instanceof Error ? error.message : "Could not send this job to the pipeline.",
@@ -962,7 +1060,7 @@ export default function InvoiceSystem() {
       }
 
       if (savedToAdmin) {
-        goToDashboard();
+        leaveInvoicePage();
         return;
       }
 
@@ -974,6 +1072,129 @@ export default function InvoiceSystem() {
       setToast({ message: "Failed to save quote to dashboard", type: "error" });
     } finally {
       setIsSavingQuote(false);
+    }
+  };
+
+  const syncJobFromDocument = async (opportunityIdForJob: string) => {
+    const primaryService =
+      services.find((item) => item.service.trim())?.service ?? "";
+    const website = client.url.trim();
+    const normalizedWebsite =
+      website && !/^https?:\/\//i.test(website) ? `https://${website}` : website;
+    const response = await fetch(
+      `/api/crm/opportunities/${encodeURIComponent(opportunityIdForJob)}`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "update",
+          name: client.clientName.trim(),
+          company: client.companyName,
+          title: client.projectName.trim(),
+          service: primaryService,
+          budget: String(grandTotal),
+          timeline: "",
+          contact: notes.trim().slice(0, 200),
+          email: client.email.trim(),
+          phone: client.phone,
+          website: normalizedWebsite,
+          estimatedValueCents: dollarsToCents(grandTotal),
+        }),
+      }
+    );
+    if (!response.ok) {
+      const payload = (await response.json().catch(() => ({}))) as {
+        error?: string;
+      };
+      throw new Error(payload.error || "The job could not be updated.");
+    }
+  };
+
+  const linkDocumentToOpportunity = async (
+    draftId: string,
+    opportunityIdOverride?: string
+  ) => {
+    const opportunityIdForJob =
+      opportunityIdOverride ?? linkedOpportunityId ?? opportunityId;
+    if (!opportunityIdForJob) return;
+    const recordId =
+      state.docType === "Quote" ? `quote-${draftId}` : `doc-${draftId}`;
+    await upsertStorageRecord({
+      id: recordId,
+      binId: state.docType === "Quote" ? "quotes" : "documents",
+      source: "invoice-app",
+      data: {
+        draftId,
+        docType: state.docType,
+        projectName: client.projectName,
+        documentNumber: client.documentNumber,
+        opportunityId: opportunityIdForJob,
+        state,
+      },
+    });
+    notifyStorageChanged();
+  };
+
+  const handleUpdateJobDocument = async () => {
+    const opportunityIdForJob = linkedOpportunityId || opportunityId;
+    if (!opportunityIdForJob) return;
+
+    setIsUpdatingJob(true);
+    try {
+      const draftId = currentDraftId ?? opportunityIdForJob;
+      const finalize =
+        state.docType === "Quote" ? finalizeCompletedQuote : finalizeCompletedInvoice;
+      const { draftId: savedId, savedToAdmin } = await finalize(state, draftId);
+      setCurrentDraftId(savedId);
+
+      if (!savedToAdmin) {
+        setToast({
+          message: "Saved locally — cloud sync failed",
+          type: "error",
+        });
+        return;
+      }
+
+      await linkDocumentToOpportunity(savedId);
+      await syncJobFromDocument(opportunityIdForJob);
+
+      if (state.docType === "Quote") {
+        const versionResponse = await fetch("/api/crm/quotes", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            opportunityId: opportunityIdForJob,
+            state,
+            legacyRecordId: `quote-${savedId}`,
+          }),
+        });
+        if (!versionResponse.ok) {
+          const payload = (await versionResponse.json().catch(() => ({}))) as {
+            error?: string;
+          };
+          setToast({
+            message:
+              payload.error ||
+              "Document saved, but the CRM quote version was not updated.",
+            type: "error",
+          });
+          return;
+        }
+      }
+
+      setToast({
+        message: "Job updated with your changes.",
+        type: "success",
+      });
+      leaveInvoicePage();
+    } catch (error) {
+      setToast({
+        message:
+          error instanceof Error ? error.message : "Could not update this job.",
+        type: "error",
+      });
+    } finally {
+      setIsUpdatingJob(false);
     }
   };
 
@@ -1002,7 +1223,7 @@ export default function InvoiceSystem() {
         return;
       }
 
-      goToDashboard();
+      leaveInvoicePage();
     } catch {
       setToast({ message: "Failed to convert invoice", type: "error" });
     } finally {
@@ -1065,11 +1286,7 @@ export default function InvoiceSystem() {
             {adminReturnPath ? (
               <button
                 type="button"
-                onClick={() => {
-                  const path = adminReturnPath;
-                  clearAdminReturnPath();
-                  router.push(path);
-                }}
+                onClick={leaveInvoicePage}
                 className="btn-outline inline-flex items-center gap-1 text-xs"
               >
                 ← Back
@@ -1208,14 +1425,28 @@ export default function InvoiceSystem() {
                       />
                     </Field>
                   </div>
-                  <div className="block min-w-0">
-                    <span className="doc-label text-[9px]">Tax Rate</span>
-                    <TaxRatePills
-                      value={normalizeTaxRate(taxRate)}
-                      onChange={(rate) =>
-                        setState((prev) => ({ ...prev, taxRate: rate }))
-                      }
-                    />
+                  <div className="grid gap-1.5 sm:grid-cols-2">
+                    <div className="block min-w-0">
+                      <span className="doc-label text-[9px]">Tax Rate</span>
+                      <TaxRatePills
+                        value={normalizeTaxRate(taxRate)}
+                        onChange={(rate) =>
+                          setState((prev) => ({ ...prev, taxRate: rate }))
+                        }
+                      />
+                    </div>
+                    <div className="block min-w-0">
+                      <span className="doc-label text-[9px]">Client discount</span>
+                      <ClientDiscountField
+                        value={displayDiscountPercent}
+                        onChange={(pct) =>
+                          setState((prev) => ({
+                            ...prev,
+                            discountPercent: normalizeDiscountPercent(pct),
+                          }))
+                        }
+                      />
+                    </div>
                   </div>
                 </div>
               </div>
@@ -1418,6 +1649,12 @@ export default function InvoiceSystem() {
                   )}
                   <SummaryRow label="Labor" value={money(laborTotal)} />
                   <SummaryRow label="Subtotal" value={money(subtotal)} />
+                  {discountAmount > 0 && (
+                    <SummaryRow
+                      label={`Discount (${displayDiscountPercent}%)`}
+                      value={`−${money(discountAmount)}`}
+                    />
+                  )}
                   <SummaryRow label="Tax" value={money(taxAmount)} />
                   <SummaryRow label="Total" value={money(grandTotal)} />
                   {docType === "Invoice" && (
@@ -1472,7 +1709,7 @@ export default function InvoiceSystem() {
           </div>
         </article>
 
-        {emailProductionReady === false && (
+        {emailReady === false && (
           <div className="mx-auto mt-4 max-w-[816px]">
             <EmailSetupNotice />
           </div>
@@ -1502,7 +1739,17 @@ export default function InvoiceSystem() {
           >
             {isSendingEmail ? "Sending…" : "Email"}
           </button>
-          {docType === "Quote" && (
+          {isJobDocumentEdit ? (
+            <button
+              type="button"
+              onClick={() => void handleUpdateJobDocument()}
+              disabled={isUpdatingJob}
+              className="btn"
+            >
+              {isUpdatingJob ? "Updating…" : "Update"}
+            </button>
+          ) : null}
+          {docType === "Quote" && !isJobDocumentEdit ? (
             <button
               type="button"
               onClick={handleSaveToQuotes}
@@ -1511,8 +1758,8 @@ export default function InvoiceSystem() {
             >
               {isSavingQuote ? "Saving…" : "Save to Quotes"}
             </button>
-          )}
-          {docType === "Invoice" && (
+          ) : null}
+          {docType === "Invoice" && !isJobDocumentEdit ? (
             <button
               type="button"
               onClick={handleGenerateInvoice}
@@ -1521,7 +1768,7 @@ export default function InvoiceSystem() {
             >
               {isGeneratingInvoice ? "Saving…" : "Generate Invoice"}
             </button>
-          )}
+          ) : null}
           {docType === "Quote" && (
             <button
               type="button"
@@ -1642,6 +1889,55 @@ function Field({
 }
 
 const TAX_RATE_OPTIONS: TaxRatePercent[] = [0, 7, 8.75, 9];
+
+const CLIENT_DISCOUNT_OPTIONS = [0, 5, 10, 15, 20] as const;
+
+function ClientDiscountField({
+  value,
+  onChange,
+}: {
+  value: number;
+  onChange: (percent: number) => void;
+}) {
+  const normalized = normalizeDiscountPercent(value);
+  return (
+    <div className="space-y-1">
+      <div
+        className="tax-rate-pills flex-wrap"
+        role="radiogroup"
+        aria-label="Client discount percent"
+      >
+        {CLIENT_DISCOUNT_OPTIONS.map((pct) => (
+          <button
+            key={pct}
+            type="button"
+            role="radio"
+            aria-checked={normalized === pct}
+            className={`tax-rate-pill ${normalized === pct ? "tax-rate-pill-active" : ""}`}
+            onClick={() => onChange(pct)}
+          >
+            {pct === 0 ? "None" : `${pct}%`}
+          </button>
+        ))}
+      </div>
+      <div className="flex items-center gap-1">
+        <input
+          type="number"
+          min={0}
+          max={100}
+          step={0.5}
+          className="field field-compact w-[4.5rem] tabular-nums"
+          aria-label="Custom discount percent"
+          value={normalized}
+          onChange={(e) =>
+            onChange(normalizeDiscountPercent(Number(e.target.value)))
+          }
+        />
+        <span className="text-[11px] text-zinc-500">%</span>
+      </div>
+    </div>
+  );
+}
 
 function TaxRatePills({
   value,

@@ -43,6 +43,11 @@ export function checkMagic(mime: string, bytes: Uint8Array, svgText?: string): M
     const head = ascii(bytes, 6);
     return head === "GIF87a" || head === "GIF89a" ? { ok: true } : { ok: false, reason: "not a gif" };
   }
+  if (mime === "image/heic" || mime === "image/heif") {
+    return bytes.length >= 12 && ascii(bytes.slice(4, 8), 4) === "ftyp"
+      ? { ok: true }
+      : { ok: false, reason: "not a heic" };
+  }
   if (mime === "image/webp") {
     const riff = ascii(bytes, 4) === "RIFF";
     const webp = bytes.length >= 12 && ascii(bytes.slice(8, 12), 4) === "WEBP";

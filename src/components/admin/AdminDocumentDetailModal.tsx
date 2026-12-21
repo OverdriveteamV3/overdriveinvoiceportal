@@ -9,6 +9,7 @@ import { formatClientAddress, hasClientAddress } from "@/lib/client-form";
 import {
   calculateDraftTotals,
   formatMoney,
+  generateDocumentNumber,
   getTodayDate,
   type DocType,
   type DraftState,
@@ -18,8 +19,11 @@ import { DATA_BINS, type StoredRecord } from "@/lib/storage/dataBins";
 import {
   deleteStoredRecord,
   fetchRecordById,
+  finalizeCompletedInvoice,
+  notifyStorageChanged,
   openSubmissionInEditor,
   resolveDraftStateForOpen,
+  upsertStorageRecord,
 } from "@/lib/storage/dbClient";
 
 type AdminDocumentDetailModalProps = {
@@ -46,6 +50,8 @@ type DetailSnapshot = {
   serviceSubtotal: number | null;
   laborTotal: number | null;
   subtotal: number | null;
+  discountAmount: number | null;
+  discountPercent: number | null;
   taxAmount: number | null;
   deposit: number | null;
   amountPaid: number | null;
@@ -122,6 +128,8 @@ function snapshotFromState(
     serviceSubtotal: totals.serviceSubtotal,
     laborTotal: totals.laborTotal,
     subtotal: totals.subtotal,
+    discountAmount: totals.discountAmount,
+    discountPercent: totals.discountPercent,
     taxAmount: totals.taxAmount,
     deposit: totals.deposit,
     amountPaid: totals.amountPaid,
@@ -154,6 +162,8 @@ function snapshotFromRecord(record: StoredRecord): DetailSnapshot {
     serviceSubtotal: null,
     laborTotal: null,
     subtotal: null,
+    discountAmount: null,
+    discountPercent: null,
     taxAmount: null,
     deposit: null,
     amountPaid: null,
@@ -211,6 +221,7 @@ export default function AdminDocumentDetailModal({
   const [detail, setDetail] = useState<DetailSnapshot | null>(null);
   const [loading, setLoading] = useState(false);
   const [opening, setOpening] = useState(false);
+  const [converting, setConverting] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -285,7 +296,9 @@ export default function AdminDocumentDetailModal({
     try {
       const opened = await openSubmissionInEditor(record);
       if (opened) {
-        router.push("/invoice");
+        const path =
+          detail?.docType === "Invoice" ? "/invoice?doc=invoice" : "/invoice?doc=quote";
+        router.push(path);
       } else {
         setError("This record cannot be opened in the editor.");
       }
@@ -293,6 +306,88 @@ export default function AdminDocumentDetailModal({
       setError("Failed to open in editor.");
     } finally {
       setOpening(false);
+    }
+  };
+
+  const handleConvertToInvoice = async () => {
+    if (
+      !window.confirm(
+        "Convert this quote to an invoice? It will move from Quotes to Invoices with a new invoice number."
+      )
+    ) {
+      return;
+    }
+
+    setConverting(true);
+    setError(null);
+    try {
+      let resolvedState: DraftState | null = null;
+      let draftId: string | null = record.data.draftId
+        ? String(record.data.draftId)
+        : null;
+
+      if (record.binId === "drafts" && record.data.state) {
+        resolvedState = record.data.state as DraftState;
+        draftId =
+          draftId ?? record.id.replace(/^draft-/, "");
+      } else {
+        const resolved = await resolveDraftStateForOpen(record);
+        resolvedState = resolved?.state ?? null;
+        draftId = resolved?.draftId ?? draftId;
+      }
+
+      if (!resolvedState || !draftId) {
+        setError("Could not load this quote for conversion.");
+        return;
+      }
+
+      const invoiceState: DraftState = {
+        ...resolvedState,
+        docType: "Invoice",
+        client: {
+          ...resolvedState.client,
+          documentNumber: generateDocumentNumber("Invoice"),
+        },
+      };
+
+      const opportunityId = record.data.opportunityId
+        ? String(record.data.opportunityId)
+        : "";
+
+      const { savedToAdmin } = await finalizeCompletedInvoice(invoiceState, draftId);
+      if (!savedToAdmin) {
+        setError("Invoice could not be saved to the database.");
+        return;
+      }
+
+      if (opportunityId) {
+        await upsertStorageRecord({
+          id: `doc-${draftId}`,
+          binId: "documents",
+          source: record.source ?? "invoice-app",
+          data: {
+            ...record.data,
+            draftId,
+            docType: "Invoice",
+            projectName: invoiceState.client.projectName,
+            documentNumber: invoiceState.client.documentNumber,
+            opportunityId,
+            state: invoiceState,
+          },
+        });
+      }
+
+      if (record.binId === "quotes" && record.id.startsWith("quote-")) {
+        await deleteStoredRecord(record.id);
+      }
+
+      notifyStorageChanged();
+      await onUpdated?.();
+      onClose();
+    } catch {
+      setError("Failed to convert this quote to an invoice.");
+    } finally {
+      setConverting(false);
     }
   };
 
@@ -350,7 +445,10 @@ export default function AdminDocumentDetailModal({
     detail.balanceDue !== null &&
     detail.balanceDue > 0.01;
 
-  const busy = opening || deleting;
+  const showConvertToInvoice =
+    detail?.docType === "Quote" && record.binId === "quotes";
+
+  const busy = opening || converting || deleting;
 
   const modal = (
     <div
@@ -485,6 +583,12 @@ export default function AdminDocumentDetailModal({
                         value={formatMoney(detail.subtotal)}
                       />
                     ) : null}
+                    {detail.discountAmount !== null && detail.discountAmount > 0 ? (
+                      <BalanceRow
+                        label={`Discount (${detail.discountPercent ?? 0}%)`}
+                        value={`−${formatMoney(detail.discountAmount)}`}
+                      />
+                    ) : null}
                     {detail.taxAmount !== null && detail.taxAmount > 0 ? (
                       <BalanceRow label="Tax" value={formatMoney(detail.taxAmount)} />
                     ) : null}
@@ -584,14 +688,26 @@ export default function AdminDocumentDetailModal({
         </div>
 
         <div className="border-t border-zinc-100 bg-zinc-50/50 px-6 py-4">
-          <button
-            type="button"
-            onClick={() => void handleEdit()}
-            disabled={busy || detail?.canOpenInEditor === false}
-            className="btn w-full text-sm disabled:opacity-40"
-          >
-            {opening ? "Opening in editor…" : "Open in invoice app"}
-          </button>
+          <div className="flex flex-col gap-2">
+            {showConvertToInvoice ? (
+              <button
+                type="button"
+                onClick={() => void handleConvertToInvoice()}
+                disabled={busy || loading}
+                className="btn w-full text-sm disabled:opacity-40"
+              >
+                {converting ? "Moving to invoices…" : "Convert to invoice"}
+              </button>
+            ) : null}
+            <button
+              type="button"
+              onClick={() => void handleEdit()}
+              disabled={busy || detail?.canOpenInEditor === false}
+              className="btn-outline w-full text-sm disabled:opacity-40"
+            >
+              {opening ? "Opening in editor…" : "Open in invoice app"}
+            </button>
+          </div>
         </div>
       </div>
     </div>

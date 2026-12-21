@@ -1,7 +1,12 @@
 import { MASTER_PROFILE_ID } from "@/lib/admin-auth-constants";
 import { getSupabaseAdmin } from "@/lib/storage/supabaseDatabaseStore";
 import type { DraftState } from "@/lib/drafts";
-import { calculateDraftTotals, createDefaultState } from "@/lib/drafts";
+import {
+  calculateDraftTotals,
+  createDefaultState,
+  stackLines,
+  systemLines,
+} from "@/lib/drafts";
 import { resolveStateFromDocumentRecord } from "@/lib/client-balances";
 import {
   centsFromBudget,
@@ -11,10 +16,22 @@ import {
   sumUsd,
   type InvoiceMoneyStatus,
 } from "@/lib/crm/money";
-import { lifecycleForSalesStage } from "@/lib/crm/pipeline-map";
+import {
+  inProductionFromProjectRows,
+  shouldShowOnPipelineBoard,
+} from "@/lib/crm/pipeline-board-visibility";
+import { columnForStage, lifecycleForSalesStage } from "@/lib/crm/pipeline-map";
+import { projectWorklistBucket } from "@/lib/crm/project-worklist";
+import { PRODUCTION_JOB_TASK_IDS } from "@/lib/crm/pipeline-tasks";
+import { isProductionJobComplete } from "@/lib/crm/project-worklist";
 import { canCloseWon, isOpenPipelineStage, isSalesStage, type SalesStage } from "@/lib/crm/stages";
+import { opportunityIdFromRecord } from "@/lib/document-list-meta";
+import { readDocumentPaymentHistory } from "@/lib/document-payment-history";
+import type { StoredRecord } from "@/lib/storage/dataBins";
 import { draftStateToSyncRecords } from "@/lib/storage/dbClient";
-import { bulkUpsertRecords, deletedDocumentOpportunityIds, getDeletedRecords, getRecordsByBin, promoteQuotesToInvoices } from "@/lib/storage/internalDatabase";
+import { bulkUpsertRecords, deletedDocumentOpportunityIds, getDeletedRecords, getRecordsByBin, promoteQuotesToInvoices, readDatabase } from "@/lib/storage/internalDatabase";
+import { belongsToScope } from "@/lib/storage/storage-scope";
+import { quoteFormDetails } from "@/lib/quote/intake";
 import { storageScopeFromProfileId } from "@/lib/storage/storage-auth";
 
 export function crmClient() {
@@ -36,6 +53,7 @@ function snapshotFromDraft(state: DraftState) {
     snapshot: {
       docType: state.docType,
       taxRate: state.taxRate,
+      discountPercent: state.discountPercent ?? 0,
       client: state.client,
       notes: state.notes,
       services: state.services.map((item) => ({
@@ -43,6 +61,19 @@ function snapshotFromDraft(state: DraftState) {
         description: item.description,
         quantity: item.quantity,
         unitPriceCents: dollarsToCents(item.unitPrice),
+      })),
+      stack: stackLines(state).map((item) => ({
+        service: item.service,
+        description: item.description,
+        quantity: item.quantity,
+        unitPriceCents: dollarsToCents(item.unitPrice),
+        recurring: item.recurring === true,
+      })),
+      systems: systemLines(state).map((line) => ({
+        title: line.title,
+        description: line.description,
+        hours: line.hours,
+        rateCents: dollarsToCents(line.rate),
       })),
       labor: {
         title: state.laborTitle,
@@ -64,6 +95,29 @@ export async function listOpportunities(profileId: string) {
     .order("updated_at", { ascending: false });
   if (error) throw new Error(error.message);
   return data ?? [];
+}
+
+/** Open pipeline board — excludes archived deals and jobs already in Projects. */
+export async function listPipelineBoardOpportunities(profileId: string) {
+  const supabase = crmClient();
+  const { data, error } = await supabase
+    .from("opportunities")
+    .select("*, clients(display_name, company_name, email, phone, website), opportunity_stage_events(to_stage, reason, created_at)")
+    .eq("profile_id", profileId)
+    .is("archived_at", null)
+    .order("updated_at", { ascending: false });
+  if (error) throw new Error(error.message);
+  const rows = data ?? [];
+
+  const { data: projects, error: projectError } = await supabase
+    .from("projects")
+    .select("orders(opportunity_id)")
+    .eq("profile_id", profileId);
+  if (projectError) throw new Error(projectError.message);
+
+  const inProduction = inProductionFromProjectRows(projects ?? []);
+
+  return rows.filter((row) => shouldShowOnPipelineBoard(row, inProduction));
 }
 
 function clampTemperature(value: number) {
@@ -92,6 +146,11 @@ export async function createOpportunity(input: {
   nextAction?: string;
   followUpOn?: string | null;
   temperatureF?: number;
+  ownerProfileId?: string;
+  assigneeName?: string;
+  address?: string;
+  socialHandle?: string;
+  socialPlatform?: string;
 }) {
   const supabase = crmClient();
   const email = (input.email ?? "").trim().toLowerCase();
@@ -145,7 +204,7 @@ export async function createOpportunity(input: {
       preferred_contact: input.preferredContact?.trim() ?? "",
       budget_range: input.budgetRange?.trim() ?? "",
       desired_timeline: input.desiredTimeline?.trim() ?? "",
-      owner_profile_id: input.profileId,
+      owner_profile_id: input.ownerProfileId?.trim() || input.profileId,
       next_action: input.nextAction?.trim() || "Qualify the lead",
       follow_up_on: input.followUpOn ?? null,
       estimated_value_cents: input.estimatedValueCents ?? 0,
@@ -155,11 +214,18 @@ export async function createOpportunity(input: {
     .single();
   if (error || !opportunity) throw new Error(error?.message ?? "Opportunity was not created.");
 
+  const intake: Record<string, unknown> = {};
   if (input.temperatureF !== undefined) {
-    await supabase
-      .from("opportunities")
-      .update({ intake: { temperatureF: clampTemperature(input.temperatureF) } })
-      .eq("id", opportunity.id);
+    intake.temperatureF = clampTemperature(input.temperatureF);
+  }
+  if (input.address?.trim()) intake.address = input.address.trim();
+  if (input.socialPlatform?.trim()) intake.socialPlatform = input.socialPlatform.trim();
+  if (input.socialHandle?.trim()) intake.socialHandle = input.socialHandle.trim();
+  if (input.assigneeName?.trim()) {
+    intake.pipeline = { agent: input.assigneeName.trim() };
+  }
+  if (Object.keys(intake).length > 0) {
+    await supabase.from("opportunities").update({ intake }).eq("id", opportunity.id);
   }
 
   await supabase.from("opportunity_stage_events").insert({
@@ -175,7 +241,7 @@ export async function createOpportunity(input: {
     kind: "task",
     body: input.nextAction?.trim() || "Qualify the lead",
     due_on: input.followUpOn ?? null,
-    assignee_profile_id: input.profileId,
+    assignee_profile_id: input.ownerProfileId?.trim() || input.profileId,
   });
   await supabase.from("audit_events").insert({
     actor: input.actor,
@@ -295,7 +361,10 @@ function quoteBudget(value: string) {
   return centsFromBudget(value) / 100;
 }
 
-async function saveApprovedJobQuote(opportunityId: string, profileId: string) {
+async function quoteStateFromOpportunityRow(
+  profileId: string,
+  opportunityId: string
+): Promise<DraftState> {
   const supabase = crmClient();
   const { data: row, error } = await supabase
     .from("opportunities")
@@ -307,6 +376,19 @@ async function saveApprovedJobQuote(opportunityId: string, profileId: string) {
     .maybeSingle();
   if (error) throw new Error(error.message);
   if (!row) throw new Error("Opportunity not found.");
+
+  const scope = storageScopeFromProfileId(profileId);
+  const quotes = await getRecordsByBin(scope, "quotes");
+  const stored = quotes.find(
+    (record) =>
+      record.id === `quote-${opportunityId}` ||
+      String(record.data.opportunityId ?? "") === opportunityId ||
+      String(record.data.draftId ?? "") === opportunityId
+  );
+  if (stored) {
+    const resolved = resolveStateFromDocumentRecord(stored);
+    if (resolved) return resolved;
+  }
 
   const client = Array.isArray(row.clients) ? row.clients[0] : row.clients;
   const intake =
@@ -335,6 +417,11 @@ async function saveApprovedJobQuote(opportunityId: string, profileId: string) {
     .map((value) => String(value ?? "").trim())
     .filter(Boolean)
     .join(" · ");
+  return state;
+}
+
+async function saveApprovedJobQuote(opportunityId: string, profileId: string) {
+  const state = await quoteStateFromOpportunityRow(profileId, opportunityId);
 
   const records = draftStateToSyncRecords(state, opportunityId, "invoice-app");
   if (records[0]) records[0].data.opportunityId = opportunityId;
@@ -741,11 +828,15 @@ export async function updateSubmission(input: {
   email: string;
   phone: string;
   website: string;
+  address?: string;
+  socialHandle?: string;
+  socialPlatform?: string;
+  estimatedValueCents?: number;
 }) {
   const supabase = crmClient();
   const { data: row, error } = await supabase
     .from("opportunities")
-    .select("id, client_id")
+    .select("id, client_id, intake")
     .eq("id", input.opportunityId)
     .eq("profile_id", input.profileId)
     .maybeSingle();
@@ -753,6 +844,31 @@ export async function updateSubmission(input: {
   if (!row) throw new Error("Opportunity not found.");
 
   const budgetCents = centsFromBudget(input.budget);
+  const estimatedCents =
+    input.estimatedValueCents !== undefined && input.estimatedValueCents > 0
+      ? Math.round(input.estimatedValueCents)
+      : budgetCents;
+  const existingIntake =
+    row.intake && typeof row.intake === "object" && !Array.isArray(row.intake)
+      ? (row.intake as Record<string, unknown>)
+      : {};
+  const nextIntake: Record<string, unknown> = { ...existingIntake };
+  if (input.address !== undefined) {
+    const address = input.address.trim();
+    if (address) nextIntake.address = address;
+    else delete nextIntake.address;
+  }
+  if (input.socialPlatform !== undefined) {
+    const socialPlatform = input.socialPlatform.trim();
+    if (socialPlatform) nextIntake.socialPlatform = socialPlatform;
+    else delete nextIntake.socialPlatform;
+  }
+  if (input.socialHandle !== undefined) {
+    const socialHandle = input.socialHandle.trim();
+    if (socialHandle) nextIntake.socialHandle = socialHandle;
+    else delete nextIntake.socialHandle;
+  }
+
   const { error: opportunityError } = await supabase
     .from("opportunities")
     .update({
@@ -761,7 +877,8 @@ export async function updateSubmission(input: {
       budget_range: input.budget.trim(),
       desired_timeline: input.timeline.trim(),
       preferred_contact: input.contact.trim(),
-      ...(budgetCents > 0 ? { estimated_value_cents: budgetCents } : {}),
+      intake: nextIntake,
+      ...(estimatedCents > 0 ? { estimated_value_cents: estimatedCents } : {}),
     })
     .eq("id", input.opportunityId)
     .eq("profile_id", input.profileId);
@@ -1003,6 +1120,29 @@ export async function listQuoteVersions(profileId: string, opportunityId: string
   return data ?? [];
 }
 
+export async function getLatestQuoteVersionSnapshot(
+  profileId: string,
+  opportunityId: string
+) {
+  const supabase = crmClient();
+  const { data: opp } = await supabase
+    .from("opportunities")
+    .select("id")
+    .eq("id", opportunityId)
+    .eq("profile_id", profileId)
+    .maybeSingle();
+  if (!opp) return null;
+  const { data, error } = await supabase
+    .from("quote_versions")
+    .select("snapshot")
+    .eq("opportunity_id", opportunityId)
+    .order("version_number", { ascending: false })
+    .limit(1)
+    .maybeSingle();
+  if (error) throw new Error(error.message);
+  return data?.snapshot ?? null;
+}
+
 export async function createQuoteVersion(input: {
   profileId: string;
   opportunityId: string;
@@ -1094,6 +1234,173 @@ export async function acceptQuoteVersion(input: {
   const { ensureProjectReadiness } = await import("@/lib/quote/delivery");
   await ensureProjectReadiness(orderId);
   return data as { orderId: string; created: boolean };
+}
+
+export async function startOpportunityProduction(input: {
+  profileId: string;
+  opportunityId: string;
+  actor: string;
+  skipClientEmail?: boolean;
+}) {
+  const supabase = crmClient();
+  const { data: oppRow, error: oppError } = await supabase
+    .from("opportunities")
+    .select("id, archived_at")
+    .eq("id", input.opportunityId)
+    .eq("profile_id", input.profileId)
+    .maybeSingle();
+  if (oppError) throw new Error(oppError.message);
+  if (!oppRow) throw new Error("Opportunity not found.");
+  if (oppRow.archived_at) {
+    throw new Error("This job is already off the pipeline.");
+  }
+
+  const { data: orderWithProject } = await supabase
+    .from("orders")
+    .select("id, projects(id)")
+    .eq("opportunity_id", input.opportunityId)
+    .order("created_at", { ascending: false })
+    .limit(1)
+    .maybeSingle();
+  const existingProject = Array.isArray(orderWithProject?.projects)
+    ? orderWithProject.projects[0]
+    : orderWithProject?.projects;
+  if (existingProject?.id && orderWithProject?.id) {
+    await linkDepositProject(input.opportunityId, String(existingProject.id));
+    await setOpportunityStage({
+      opportunityId: input.opportunityId,
+      profileId: input.profileId,
+      stage: "closed_won",
+      actor: input.actor,
+      reason: "Production already started",
+    });
+    await supabase
+      .from("opportunities")
+      .update({ lifecycle: "onboarding" })
+      .eq("id", input.opportunityId);
+    await archiveOpportunity({
+      opportunityId: input.opportunityId,
+      profileId: input.profileId,
+      actor: input.actor,
+      reason: "Production started — moved to Projects",
+    });
+    return {
+      ok: true,
+      projectId: String(existingProject.id),
+      orderId: String(orderWithProject.id),
+      created: false,
+    };
+  }
+
+  let orderId: string | null = null;
+  const { data: order } = await supabase
+    .from("orders")
+    .select("id")
+    .eq("opportunity_id", input.opportunityId)
+    .order("created_at", { ascending: false })
+    .limit(1)
+    .maybeSingle();
+  if (order?.id) orderId = String(order.id);
+
+  if (!orderId) {
+    const { data: latestVersion } = await supabase
+      .from("quote_versions")
+      .select("id")
+      .eq("opportunity_id", input.opportunityId)
+      .order("version_number", { ascending: false })
+      .limit(1)
+      .maybeSingle();
+    let quoteVersionId = latestVersion?.id ? String(latestVersion.id) : "";
+    if (!quoteVersionId) {
+      const state = await quoteStateFromOpportunityRow(input.profileId, input.opportunityId);
+      const created = await createQuoteVersion({
+        profileId: input.profileId,
+        opportunityId: input.opportunityId,
+        state,
+        legacyRecordId: `quote-${input.opportunityId}`,
+        depositType: "none",
+        depositPercent: 0,
+        revisionAllowance: 3,
+      });
+      quoteVersionId = String(created.id);
+    }
+    const accepted = await acceptQuoteVersion({
+      profileId: input.profileId,
+      quoteVersionId,
+      actor: input.actor,
+      ip: "",
+      userAgent: "admin-start-production",
+    });
+    orderId = accepted.orderId;
+  }
+
+  if (!orderId) throw new Error("Could not create an order for this job.");
+
+  const { data: projectIdRaw, error: openError } = await supabase.rpc("crm_open_project", {
+    p_order_id: orderId,
+  });
+  if (openError) throw new Error(openError.message);
+  const projectId = String(projectIdRaw);
+
+  const { ensureProjectReadiness } = await import("@/lib/quote/delivery");
+  await ensureProjectReadiness(orderId);
+  await linkDepositProject(input.opportunityId, projectId);
+
+  await setOpportunityStage({
+    opportunityId: input.opportunityId,
+    profileId: input.profileId,
+    stage: "closed_won",
+    actor: input.actor,
+    reason: "Production started from pipeline",
+  });
+  await supabase
+    .from("opportunities")
+    .update({ lifecycle: "onboarding" })
+    .eq("id", input.opportunityId);
+
+  await archiveOpportunity({
+    opportunityId: input.opportunityId,
+    profileId: input.profileId,
+    actor: input.actor,
+    reason: "Production started — moved to Projects",
+  });
+
+  const { data: notifyRow } = await supabase
+    .from("opportunities")
+    .select("title, clients(email, display_name)")
+    .eq("id", input.opportunityId)
+    .maybeSingle();
+  const client = Array.isArray(notifyRow?.clients) ? notifyRow.clients[0] : notifyRow?.clients;
+  const email = String(client?.email ?? "").trim();
+  const title = String(notifyRow?.title ?? "your project").trim();
+  const clientName = String(client?.display_name ?? "").trim() || "there";
+
+  await supabase.from("activities").insert({
+    opportunity_id: input.opportunityId,
+    profile_id: input.profileId,
+    kind: "note",
+    body: `[production:started] ${title} is in production. Complete onboarding in your client portal.`,
+    client_visible: true,
+  });
+
+  if (email && !input.skipClientEmail) {
+    const { sendPlainEmail } = await import("@/lib/invoice-email-server");
+    const appOrigin =
+      process.env.NEXT_PUBLIC_APP_URL?.trim() ||
+      (process.env.VERCEL_URL ? `https://${process.env.VERCEL_URL}` : "http://localhost:3000");
+    await sendPlainEmail({
+      to: email,
+      subject: `Production started — ${title}`,
+      text: `Hi ${clientName},\n\nYour project "${title}" is now in production.\n\nSign in to your client portal to complete onboarding and track progress:\n${appOrigin}/portal\n\n— Over Drive`,
+    }).catch(() => undefined);
+  }
+
+  await promoteQuotesToInvoices(
+    storageScopeFromProfileId(input.profileId),
+    new Set([input.opportunityId])
+  );
+
+  return { ok: true, projectId, orderId, created: true };
 }
 
 export async function listOrders(profileId: string) {
@@ -1333,6 +1640,350 @@ export async function listProjects(profileId: string) {
   return data ?? [];
 }
 
+type HistoryPayment = {
+  id: string;
+  amountCents: number;
+  currency: string;
+  status: string;
+  method: string;
+  reference: string;
+  note: string;
+  receivedOn: string | null;
+  createdAt: string;
+  allocatedCents: number;
+};
+
+type HistoryInvoice = {
+  id: string;
+  documentNumber: string;
+  kind: string;
+  status: string;
+  totalCents: number;
+  paidCents: number;
+  balanceDueCents: number;
+  currency: string;
+  dueOn: string | null;
+  createdAt: string;
+  legacyRecordId: string | null;
+  payments: HistoryPayment[];
+};
+
+export async function getProjectJobHistory(profileId: string, projectId: string) {
+  const supabase = crmClient();
+  const { data: project, error } = await supabase
+    .from("projects")
+    .select(
+      "id, name, stage, created_at, updated_at, production_checks, next_action, order_id, clients(display_name, company_name, email, phone, website), orders(id, document_number, total_cents, currency, status, created_at, opportunity_id, agreements(id, status, accepted_at), invoices(id, document_number, kind, status, total_cents, currency, due_on, created_at, legacy_record_id, payment_allocations(amount_cents, payments(id, amount_cents, currency, status, method, reference, note, received_on, created_at))))"
+    )
+    .eq("id", projectId)
+    .eq("profile_id", profileId)
+    .maybeSingle();
+  if (error) throw new Error(error.message);
+  if (!project) throw new Error("Project not found.");
+
+  const orderRaw = Array.isArray(project.orders) ? project.orders[0] : project.orders;
+  const opportunityId = orderRaw?.opportunity_id ? String(orderRaw.opportunity_id) : "";
+
+  let opportunity: Record<string, unknown> | null = null;
+  let quoteVersions: Array<Record<string, unknown>> = [];
+  let productionActivityAt: string | null = null;
+
+  if (opportunityId) {
+    const { data: oppRow, error: oppError } = await supabase
+      .from("opportunities")
+      .select(
+        "id, title, stage, created_at, updated_at, archived_at, archive_reason, estimated_value_cents, currency, opportunity_stage_events(from_stage, to_stage, reason, created_at)"
+      )
+      .eq("id", opportunityId)
+      .eq("profile_id", profileId)
+      .maybeSingle();
+    if (oppError) throw new Error(oppError.message);
+    opportunity = oppRow;
+
+    const { data: quotes } = await supabase
+      .from("quote_versions")
+      .select("id, version_number, total_cents, currency, created_at")
+      .eq("opportunity_id", opportunityId)
+      .order("version_number", { ascending: false })
+      .limit(5);
+    quoteVersions = quotes ?? [];
+
+    const { data: activities } = await supabase
+      .from("activities")
+      .select("created_at, body")
+      .eq("opportunity_id", opportunityId)
+      .eq("profile_id", profileId)
+      .ilike("body", "%[production:started]%")
+      .order("created_at", { ascending: true })
+      .limit(1);
+    productionActivityAt = activities?.[0]?.created_at ? String(activities[0].created_at) : null;
+  }
+
+  const scope = storageScopeFromProfileId(profileId);
+  const db = await readDatabase();
+  const recordsById = new Map(
+    db.records.filter((record) => belongsToScope(record, scope)).map((record) => [record.id, record])
+  );
+
+  function documentPaymentLines(legacyRecordId: string | null) {
+    const candidateIds = [
+      legacyRecordId,
+      opportunityId ? `quote-${opportunityId}` : null,
+    ].filter((id): id is string => Boolean(id));
+    const seen = new Set<string>();
+    const lines: Array<{ id: string; amountCents: number; at: string; kind: string }> = [];
+    for (const recordId of candidateIds) {
+      const record = recordsById.get(recordId);
+      if (!record) continue;
+      for (const entry of readDocumentPaymentHistory(record)) {
+        if (seen.has(entry.id)) continue;
+        seen.add(entry.id);
+        lines.push({
+          id: entry.id,
+          amountCents: dollarsToCents(entry.amount),
+          at: entry.at,
+          kind: entry.kind,
+        });
+      }
+    }
+    return lines;
+  }
+
+  const invoicesRaw = orderRaw?.invoices ?? [];
+  const invoiceList = (Array.isArray(invoicesRaw) ? invoicesRaw : [invoicesRaw]).filter(Boolean);
+  const invoices: HistoryInvoice[] = invoiceList.map((row) => {
+    const invoice = row as {
+      id: string;
+      document_number: string;
+      kind: string;
+      status: string;
+      total_cents: number;
+      currency: string;
+      due_on: string | null;
+      created_at: string;
+      legacy_record_id: string | null;
+      payment_allocations?: Array<{
+        amount_cents: number;
+        payments?:
+          | {
+              id: string;
+              amount_cents: number;
+              currency: string;
+              status: string;
+              method: string;
+              reference: string;
+              note: string;
+              received_on: string | null;
+              created_at: string;
+            }
+          | Array<{
+              id: string;
+              amount_cents: number;
+              currency: string;
+              status: string;
+              method: string;
+              reference: string;
+              note: string;
+              received_on: string | null;
+              created_at: string;
+            }>;
+      }>;
+    };
+    const payments: HistoryPayment[] = [];
+    for (const allocation of invoice.payment_allocations ?? []) {
+      const paymentRaw = allocation.payments;
+      const payment = Array.isArray(paymentRaw) ? paymentRaw[0] : paymentRaw;
+      if (!payment?.id) continue;
+      payments.push({
+        id: String(payment.id),
+        amountCents: Number(payment.amount_cents),
+        currency: String(payment.currency ?? "usd"),
+        status: String(payment.status),
+        method: String(payment.method ?? ""),
+        reference: String(payment.reference ?? ""),
+        note: String(payment.note ?? ""),
+        receivedOn: payment.received_on ? String(payment.received_on) : null,
+        createdAt: String(payment.created_at),
+        allocatedCents: Number(allocation.amount_cents),
+      });
+    }
+    const docLines = documentPaymentLines(
+      invoice.legacy_record_id ? String(invoice.legacy_record_id) : null
+    );
+    for (const line of docLines) {
+      payments.push({
+        id: `doc-${line.id}`,
+        amountCents: line.amountCents,
+        currency: String(invoice.currency ?? "usd"),
+        status: "succeeded",
+        method: "Document",
+        reference: "",
+        note: line.kind === "paid_in_full" ? "Paid in full on quote/invoice" : "Recorded on document",
+        receivedOn: line.at.length >= 10 ? line.at.slice(0, 10) : null,
+        createdAt: line.at,
+        allocatedCents: line.amountCents,
+      });
+    }
+    payments.sort((left, right) => right.createdAt.localeCompare(left.createdAt));
+    const crmPaid = payments
+      .filter((payment) => payment.status === "succeeded" && !payment.id.startsWith("doc-"))
+      .reduce((sum, payment) => sum + payment.allocatedCents, 0);
+    const docPaid = docLines.reduce((sum, line) => sum + line.amountCents, 0);
+    const totalCents = Number(invoice.total_cents);
+    const paidCents = Math.min(totalCents, crmPaid + docPaid);
+    const balanceDueCents = Math.max(0, totalCents - paidCents);
+    return {
+      id: String(invoice.id),
+      documentNumber: String(invoice.document_number),
+      kind: String(invoice.kind),
+      status: String(invoice.status),
+      totalCents,
+      paidCents,
+      balanceDueCents,
+      currency: String(invoice.currency ?? "usd"),
+      dueOn: invoice.due_on ? String(invoice.due_on) : null,
+      createdAt: String(invoice.created_at),
+      legacyRecordId: invoice.legacy_record_id ? String(invoice.legacy_record_id) : null,
+      payments,
+    };
+  });
+  invoices.sort((left, right) => right.createdAt.localeCompare(left.createdAt));
+
+  const orderPayments: HistoryPayment[] = [];
+  if (opportunityId) {
+    const allocatedIds = new Set(
+      invoices.flatMap((invoice) =>
+        invoice.payments.filter((payment) => !payment.id.startsWith("doc-")).map((payment) => payment.id)
+      )
+    );
+    const { data: referencePayments, error: referenceError } = await supabase
+      .from("payments")
+      .select(
+        "id, amount_cents, currency, status, method, reference, note, received_on, created_at"
+      )
+      .eq("profile_id", profileId)
+      .eq("reference", opportunityId)
+      .eq("status", "succeeded")
+      .order("created_at", { ascending: false });
+    if (referenceError) throw new Error(referenceError.message);
+    for (const payment of referencePayments ?? []) {
+      if (allocatedIds.has(String(payment.id))) continue;
+      orderPayments.push({
+        id: String(payment.id),
+        amountCents: Number(payment.amount_cents),
+        currency: String(payment.currency ?? "usd"),
+        status: String(payment.status),
+        method: String(payment.method ?? ""),
+        reference: String(payment.reference ?? ""),
+        note: String(payment.note ?? ""),
+        receivedOn: payment.received_on ? String(payment.received_on) : null,
+        createdAt: String(payment.created_at),
+        allocatedCents: Number(payment.amount_cents),
+      });
+    }
+  }
+
+  const stageEventsRaw =
+    (opportunity?.opportunity_stage_events as Array<{
+      from_stage: string;
+      to_stage: string;
+      reason: string;
+      created_at: string;
+    }> | null) ?? [];
+  const stageEvents = [...stageEventsRaw]
+    .filter((event) => event.created_at)
+    .sort((left, right) => String(left.created_at).localeCompare(String(right.created_at)));
+
+  const pipelineEnteredAt = opportunity?.created_at ? String(opportunity.created_at) : null;
+  const productionFromEvent = stageEvents.find((event) => event.to_stage === "closed_won")?.created_at;
+  const productionStartedAt =
+    productionActivityAt ??
+    (opportunity?.archived_at && String(opportunity.archive_reason ?? "").includes("Production")
+      ? String(opportunity.archived_at)
+      : null) ??
+    (productionFromEvent ? String(productionFromEvent) : null) ??
+    String(project.created_at);
+
+  const checks = Array.isArray(project.production_checks)
+    ? project.production_checks.map((id) => String(id))
+    : [];
+  const finishedAt =
+    isProductionJobComplete(checks) || String(project.stage) === "delivered" || String(project.stage) === "support"
+      ? String(project.updated_at)
+      : null;
+
+  const agreementRaw = orderRaw?.agreements;
+  const agreement = Array.isArray(agreementRaw) ? agreementRaw[0] : agreementRaw;
+
+  return {
+    project: {
+      id: String(project.id),
+      name: String(project.name),
+      stage: String(project.stage),
+      createdAt: String(project.created_at),
+      updatedAt: String(project.updated_at),
+      productionChecks: checks,
+      nextAction: String(project.next_action ?? ""),
+    },
+    client: (() => {
+      const clientRaw = project.clients;
+      const client = Array.isArray(clientRaw) ? clientRaw[0] : clientRaw;
+      return {
+        displayName: String(client?.display_name ?? ""),
+        companyName: String(client?.company_name ?? ""),
+        email: String(client?.email ?? ""),
+        phone: String(client?.phone ?? ""),
+        website: String(client?.website ?? ""),
+      };
+    })(),
+    opportunity: opportunity
+      ? {
+          id: String(opportunity.id),
+          title: String(opportunity.title ?? ""),
+          stage: String(opportunity.stage ?? ""),
+          createdAt: String(opportunity.created_at),
+          archivedAt: opportunity.archived_at ? String(opportunity.archived_at) : null,
+          archiveReason: String(opportunity.archive_reason ?? ""),
+          estimatedValueCents: Number(opportunity.estimated_value_cents ?? 0),
+          currency: String(opportunity.currency ?? "usd"),
+        }
+      : null,
+    order: orderRaw
+      ? {
+          id: String(orderRaw.id),
+          documentNumber: String(orderRaw.document_number ?? ""),
+          totalCents: Number(orderRaw.total_cents ?? 0),
+          currency: String(orderRaw.currency ?? "usd"),
+          status: String(orderRaw.status ?? ""),
+          createdAt: String(orderRaw.created_at),
+          opportunityId,
+          agreementAcceptedAt: agreement?.accepted_at ? String(agreement.accepted_at) : null,
+        }
+      : null,
+    quoteVersions: quoteVersions.map((row) => ({
+      id: String(row.id),
+      versionNumber: Number(row.version_number),
+      totalCents: Number(row.total_cents),
+      currency: String(row.currency ?? "usd"),
+      createdAt: String(row.created_at),
+    })),
+    timeline: {
+      pipelineEnteredAt,
+      productionStartedAt,
+      finishedAt,
+      agreementAcceptedAt: agreement?.accepted_at ? String(agreement.accepted_at) : null,
+    },
+    stageEvents: stageEvents.map((event) => ({
+      at: String(event.created_at),
+      fromStage: String(event.from_stage ?? ""),
+      toStage: String(event.to_stage),
+      reason: String(event.reason ?? ""),
+    })),
+    invoices,
+    orderPayments,
+  };
+}
+
 export async function updateOnboardingItem(input: {
   profileId: string;
   itemId: string;
@@ -1383,6 +2034,7 @@ export async function updateOnboardingNotes(input: {
 export async function updateProject(input: {
   profileId: string;
   projectId: string;
+  name?: string;
   stage?: string;
   blocker?: string;
   nextAction?: string;
@@ -1433,6 +2085,11 @@ export async function updateProject(input: {
       throw new Error("The balance invoice must be paid before handoff.");
     }
   }
+  if (input.name != null) {
+    const name = input.name.trim();
+    if (!name) throw new Error("Project name is required.");
+    patch.name = name;
+  }
   if (input.stage) patch.stage = input.stage;
   if (input.blocker != null) patch.blocker = input.blocker;
   if (input.nextAction != null) patch.next_action = input.nextAction;
@@ -1466,6 +2123,46 @@ export async function updateProject(input: {
       summary: { reason: input.kickoffOverrideReason },
     });
   }
+}
+
+export async function updateProjectProductionChecks(input: {
+  profileId: string;
+  projectId: string;
+  checks: string[];
+}) {
+  const supabase = crmClient();
+  const checks = input.checks
+    .map((id) => String(id).trim().slice(0, 40))
+    .filter((id) => PRODUCTION_JOB_TASK_IDS.has(id))
+    .slice(0, 24);
+  const { data: row, error } = await supabase
+    .from("projects")
+    .select("id")
+    .eq("id", input.projectId)
+    .eq("profile_id", input.profileId)
+    .maybeSingle();
+  if (error) throw new Error(error.message);
+  if (!row) throw new Error("Project not found.");
+  const patch: { production_checks: string[]; stage?: string } = { production_checks: checks };
+  if (isProductionJobComplete(checks)) {
+    patch.stage = "delivered";
+  }
+  const { error: updateError } = await supabase
+    .from("projects")
+    .update(patch)
+    .eq("id", input.projectId)
+    .eq("profile_id", input.profileId);
+  if (updateError) throw new Error(updateError.message);
+}
+
+export async function deleteProject(profileId: string, projectId: string) {
+  const supabase = crmClient();
+  const { error } = await supabase
+    .from("projects")
+    .delete()
+    .eq("id", projectId)
+    .eq("profile_id", profileId);
+  if (error) throw new Error(error.message);
 }
 
 export async function saveBudget(input: {
@@ -1553,6 +2250,7 @@ export type PlatformMoney = {
   overdueCents: number;
   invoicedCents: number;
   collectedCents: number;
+  collectedPaymentCount: number;
 };
 
 export async function platformMoney(profileId: string): Promise<PlatformMoney> {
@@ -1622,14 +2320,13 @@ export async function platformMoney(profileId: string): Promise<PlatformMoney> {
     }
   }
 
-  const paymentIds = new Set((payments.data ?? []).map((row) => row.id));
+  const succeededPayments = (payments.data ?? []).filter((row) => row.status === "succeeded");
+  const paymentIds = new Set(succeededPayments.map((row) => row.id));
   const refunded = (refunds.data ?? [])
     .filter((row) => paymentIds.has(row.payment_id))
     .reduce((sum, row) => sum + row.amount_cents, 0);
   const collected = sumUsd(
-    (payments.data ?? [])
-      .filter((row) => row.status === "succeeded")
-      .map((row) => ({ cents: row.amount_cents, currency: row.currency }))
+    succeededPayments.map((row) => ({ cents: row.amount_cents, currency: row.currency }))
   );
 
   return {
@@ -1647,6 +2344,7 @@ export async function platformMoney(profileId: string): Promise<PlatformMoney> {
       billable.map((row) => ({ cents: row.total_cents, currency: row.currency }))
     ),
     collectedCents: Math.max(0, collected - refunded),
+    collectedPaymentCount: succeededPayments.length,
   };
 }
 
@@ -1710,6 +2408,164 @@ export async function wonJobTotals(profileId: string): Promise<{ count: number; 
   };
 }
 
+export async function productionProjectTotals(
+  profileId: string
+): Promise<{ count: number; cents: number }> {
+  const totals = await dashboardJobPipelineTotals(profileId);
+  return { count: totals.production.count, cents: totals.production.cents };
+}
+
+/** Pipeline-visible jobs plus opportunities on active production projects. */
+export async function depositTrackedOpportunityIds(profileId: string): Promise<Set<string>> {
+  const supabase = crmClient();
+  const [{ data: projects, error: projectError }, { data: opportunities, error: oppError }] =
+    await Promise.all([
+      supabase
+        .from("projects")
+        .select("stage, orders(opportunity_id)")
+        .eq("profile_id", profileId),
+      supabase
+        .from("opportunities")
+        .select("id, archived_at, lifecycle")
+        .eq("profile_id", profileId),
+    ]);
+  if (projectError) throw new Error(projectError.message);
+  if (oppError) throw new Error(oppError.message);
+
+  const inProduction = inProductionFromProjectRows(projects ?? []);
+  const tracked = new Set<string>();
+  for (const row of opportunities ?? []) {
+    if (shouldShowOnPipelineBoard(row, inProduction)) {
+      tracked.add(String(row.id));
+    }
+  }
+  for (const project of projects ?? []) {
+    if (projectWorklistBucket(String(project.stage)) !== "active") continue;
+    const linked = project.orders;
+    const order = Array.isArray(linked) ? linked[0] : linked;
+    const opportunityId = (order as { opportunity_id?: string } | null)?.opportunity_id;
+    if (opportunityId) tracked.add(String(opportunityId));
+  }
+  return tracked;
+}
+
+export async function dashboardDepositTotals(
+  profileId: string,
+  records: StoredRecord[]
+): Promise<{ totalCents: number; count: number }> {
+  const tracked = await depositTrackedOpportunityIds(profileId);
+  if (tracked.size === 0) return { totalCents: 0, count: 0 };
+
+  const supabase = crmClient();
+  const [{ data: payments, error: paymentError }, { data: refunds }] = await Promise.all([
+    supabase
+      .from("payments")
+      .select("id, amount_cents, currency, status, reference")
+      .eq("profile_id", profileId)
+      .eq("status", "succeeded"),
+    supabase.from("refunds").select("amount_cents, payment_id"),
+  ]);
+  if (paymentError) throw new Error(paymentError.message);
+
+  let count = 0;
+  const succeededRows: Array<{ id: string; cents: number; currency: string }> = [];
+  for (const row of payments ?? []) {
+    const reference = String(row.reference ?? "").trim();
+    if (!reference || !tracked.has(reference)) continue;
+    succeededRows.push({
+      id: String(row.id),
+      cents: Number(row.amount_cents) || 0,
+      currency: String(row.currency ?? USD),
+    });
+    count += 1;
+  }
+  const paymentIds = new Set(succeededRows.map((row) => row.id));
+  const refunded = (refunds ?? [])
+    .filter((row) => paymentIds.has(String(row.payment_id)))
+    .reduce((sum, row) => sum + Number(row.amount_cents) || 0, 0);
+  let totalCents = Math.max(
+    0,
+    sumUsd(succeededRows.map((row) => ({ cents: row.cents, currency: row.currency }))) - refunded
+  );
+
+  const seenDocumentPayments = new Set<string>();
+  for (const record of records) {
+    if (
+      record.binId !== "drafts" &&
+      record.binId !== "documents" &&
+      record.binId !== "quotes"
+    ) {
+      continue;
+    }
+    const opportunityId = opportunityIdFromRecord(record);
+    if (!opportunityId || !tracked.has(opportunityId)) continue;
+    for (const entry of readDocumentPaymentHistory(record)) {
+      const key = `${record.id}:${entry.id}`;
+      if (seenDocumentPayments.has(key)) continue;
+      seenDocumentPayments.add(key);
+      totalCents += dollarsToCents(entry.amount);
+      count += 1;
+    }
+  }
+
+  return { totalCents, count };
+}
+
+/** Dashboard: won (not in Projects yet), active production, and finished jobs. */
+export async function dashboardJobPipelineTotals(profileId: string) {
+  const supabase = crmClient();
+  const [{ data: projects, error: projectError }, { data: opportunities, error: oppError }] =
+    await Promise.all([
+      supabase
+        .from("projects")
+        .select("stage, orders(total_cents, currency, opportunity_id)")
+        .eq("profile_id", profileId),
+      supabase
+        .from("opportunities")
+        .select("id, stage, estimated_value_cents, currency, archived_at, lifecycle")
+        .eq("profile_id", profileId)
+        .is("archived_at", null),
+    ]);
+  if (projectError) throw new Error(projectError.message);
+  if (oppError) throw new Error(oppError.message);
+
+  const productionAmounts: Array<{ cents: number; currency: string }> = [];
+  const finishedAmounts: Array<{ cents: number; currency: string }> = [];
+  const opportunityIdsWithProject = inProductionFromProjectRows(projects ?? []);
+
+  for (const row of projects ?? []) {
+    const linked = (row as { orders?: { total_cents?: number; currency?: string; opportunity_id?: string } | Array<{ total_cents?: number; currency?: string; opportunity_id?: string }> }).orders;
+    const order = Array.isArray(linked) ? linked[0] : linked;
+    const cents = Number(order?.total_cents) || 0;
+    const currency = String(order?.currency ?? USD);
+
+    const bucket = projectWorklistBucket(String(row.stage));
+    if (bucket === "active") {
+      productionAmounts.push({ cents, currency });
+    } else if (bucket === "finished") {
+      finishedAmounts.push({ cents, currency });
+    }
+  }
+
+  const wonAmounts: Array<{ cents: number; currency: string }> = [];
+  let openWonCount = 0;
+  for (const row of opportunities ?? []) {
+    if (!shouldShowOnPipelineBoard(row, opportunityIdsWithProject)) continue;
+    if (columnForStage(String(row.stage)) !== "won") continue;
+    openWonCount += 1;
+    wonAmounts.push({
+      cents: Number(row.estimated_value_cents) || 0,
+      currency: String(row.currency ?? USD),
+    });
+  }
+
+  return {
+    openWon: { count: openWonCount, cents: sumUsd(wonAmounts) },
+    finished: { count: finishedAmounts.length, cents: sumUsd(finishedAmounts) },
+    production: { count: productionAmounts.length, cents: sumUsd(productionAmounts) },
+  };
+}
+
 export async function overview(profileId: string) {
   const supabase = crmClient();
   const [money, projects, tasks] = await Promise.all([
@@ -1722,13 +2578,12 @@ export async function overview(profileId: string) {
   const { data: submissionRows, error: submissionError } = await supabase
     .from("opportunities")
     .select(
-      "id, title, service_interest, description, budget_range, desired_timeline, preferred_contact, campaign, created_at, intake, clients(display_name, company_name, email, phone, website)"
+      "id, title, service_interest, description, budget_range, desired_timeline, preferred_contact, campaign, created_at, source, lifecycle, landing_page, intake, clients(display_name, company_name, email, phone, website)"
     )
     .eq("profile_id", profileId)
-    .eq("source", "website")
-    .eq("landing_page", "/quote")
     .eq("stage", "new_lead")
     .is("archived_at", null)
+    .or('and(source.eq.website,landing_page.eq."/quote"),lifecycle.eq.draft')
     .order("created_at", { ascending: false });
   if (submissionError) throw new Error(submissionError.message);
 
@@ -1748,7 +2603,12 @@ export async function overview(profileId: string) {
     projectsOverRevision: (projects.data ?? []).filter(
       (row) => row.rounds_used >= row.revision_allowance
     ).length,
-    newSubmissions: (submissionRows ?? []).map(mapNewSubmission),
+    newSubmissions: (submissionRows ?? [])
+      .filter((row) => {
+        const websiteQuote = row.source === "website" && row.landing_page === "/quote";
+        return websiteQuote || (row.lifecycle === "draft" && quoteFormDetails(row.intake).length > 0);
+      })
+      .map(mapNewSubmission),
   };
 }
 
@@ -1770,11 +2630,14 @@ function mapNewSubmission(row: {
   preferred_contact: string;
   campaign: string;
   created_at: string;
-  intake?: { name?: string; phone?: string } | null;
+  source?: string;
+  lifecycle?: string;
+  landing_page?: string;
+  intake?: unknown;
   clients: SubmissionClient | SubmissionClient[] | null;
 }) {
   const client = Array.isArray(row.clients) ? row.clients[0] : row.clients;
-  const intake = row.intake && typeof row.intake === "object" ? row.intake : null;
+  const intake = row.intake && typeof row.intake === "object" ? (row.intake as { name?: string; phone?: string }) : null;
   return {
     id: row.id,
     title: row.title,
@@ -1791,6 +2654,7 @@ function mapNewSubmission(row: {
     email: client?.email ?? "",
     phone: client?.phone?.trim() || intake?.phone?.trim() || "",
     website: client?.website ?? "",
+    details: quoteFormDetails(row.intake),
   };
 }
 

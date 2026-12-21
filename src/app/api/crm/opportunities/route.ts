@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import {
   createOpportunity,
   listOpportunities,
+  listPipelineBoardOpportunities,
 } from "@/lib/crm/db";
 import { crmError, requireCrmAdmin } from "@/lib/crm/http";
 import { dollarsToCents } from "@/lib/crm/money";
@@ -16,11 +17,15 @@ const SOURCES = new Set([
   "manual",
 ]);
 
-export async function GET() {
+export async function GET(request: Request) {
   const profile = await requireCrmAdmin();
   if (profile instanceof NextResponse) return profile;
+  const scope = new URL(request.url).searchParams.get("scope");
   try {
-    const opportunities = await listOpportunities(profile.profileId);
+    const opportunities =
+      scope === "pipeline"
+        ? await listPipelineBoardOpportunities(profile.profileId)
+        : await listOpportunities(profile.profileId);
     return NextResponse.json({ opportunities });
   } catch (error) {
     return crmError(error);
@@ -46,6 +51,17 @@ export async function POST(request: Request) {
       email: body.email,
       phone: body.phone,
       website: body.website,
+      address: typeof body.address === "string" ? body.address : "",
+      socialHandle:
+        typeof body.socialHandle === "string"
+          ? body.socialHandle
+          : typeof body.social === "string"
+            ? body.social
+            : "",
+      socialPlatform: typeof body.socialPlatform === "string" ? body.socialPlatform : "",
+      ownerProfileId:
+        typeof body.ownerProfileId === "string" ? body.ownerProfileId.trim() : "",
+      assigneeName: typeof body.assigneeName === "string" ? body.assigneeName.trim() : "",
       title,
       serviceInterest: body.serviceInterest,
       description: body.description,

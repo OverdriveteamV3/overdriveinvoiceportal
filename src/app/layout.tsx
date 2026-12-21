@@ -1,5 +1,6 @@
 import type { Metadata } from "next";
 import { Geist, Geist_Mono } from "next/font/google";
+import Script from "next/script";
 import { AppInitSync } from "@/components/AppInitSync";
 import { CURSOR_PICKER_SCRIPT } from "@/components/cursor-picker-script";
 import CookieNotice from "@/components/home/CookieNotice";
@@ -43,7 +44,11 @@ export default async function RootLayout({
     >
       <body className="min-h-full flex flex-col">
         {process.env.NODE_ENV !== "production" ? (
-          <script id="cursor-picker-hydration" dangerouslySetInnerHTML={{ __html: CURSOR_PICKER_SCRIPT }} />
+          <Script
+            id="cursor-picker-hydration"
+            strategy="beforeInteractive"
+            dangerouslySetInnerHTML={{ __html: CURSOR_PICKER_SCRIPT }}
+          />
         ) : null}
         <AppInitSync />
         {preview ? <DevPreviewBar /> : null}

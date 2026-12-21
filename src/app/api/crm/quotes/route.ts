@@ -1,6 +1,10 @@
 import { NextResponse } from "next/server";
 import type { DraftState } from "@/lib/drafts";
-import { createQuoteVersion, listQuoteVersions } from "@/lib/crm/db";
+import {
+  createQuoteVersion,
+  getLatestQuoteVersionSnapshot,
+  listQuoteVersions,
+} from "@/lib/crm/db";
 import { crmError, requireCrmAdmin } from "@/lib/crm/http";
 
 export async function GET(request: Request) {
@@ -11,8 +15,13 @@ export async function GET(request: Request) {
     return NextResponse.json({ error: "Opportunity is required." }, { status: 400 });
   }
   try {
+    const includeSnapshot =
+      new URL(request.url).searchParams.get("includeSnapshot") === "1";
     return NextResponse.json({
       versions: await listQuoteVersions(profile.profileId, opportunityId),
+      latestSnapshot: includeSnapshot
+        ? await getLatestQuoteVersionSnapshot(profile.profileId, opportunityId)
+        : undefined,
     });
   } catch (error) {
     return crmError(error);

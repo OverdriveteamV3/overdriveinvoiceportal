@@ -1,5 +1,10 @@
-import type { DraftState, SavedDraft, SystemLine } from "@/lib/drafts";
-import { saveDraftToLibrary, systemLines } from "@/lib/drafts";
+import type { DraftState, SavedDraft, ServiceItem, SystemLine } from "@/lib/drafts";
+import {
+  createDefaultState,
+  normalizeDiscountPercent,
+  saveDraftToLibrary,
+  systemLines,
+} from "@/lib/drafts";
 import type { DataBinId, StoredRecord } from "./dataBins";
 
 function parseStoredSystems(value: unknown): SystemLine[] | undefined {
@@ -22,6 +27,180 @@ function parseStoredSystems(value: unknown): SystemLine[] | undefined {
 
 const OPEN_SUBMISSION_KEY = "overdrive-open-submission";
 const ADMIN_RETURN_KEY = "overdrive-admin-return";
+
+let openedSubmissionMemory: { state: DraftState; draftId: string } | null = null;
+let openedSubmissionPending: { state: DraftState; draftId: string } | null = null;
+
+function serviceLineScore(services: DraftState["services"] | undefined): number {
+  return (services ?? []).reduce((score, item) => {
+    let value = 0;
+    if (item.service.trim()) value += 2;
+    if (item.description.trim()) value += 2;
+    if (item.unitPrice > 0) value += 1;
+    if (item.quantity > 1) value += 1;
+    return score + value;
+  }, 0);
+}
+
+function combineServiceLines(
+  ...sources: (DraftState["services"] | undefined)[]
+): DraftState["services"] {
+  const merged: ServiceItem[] = [];
+  const keys = new Set<string>();
+
+  for (const source of sources) {
+    if (!Array.isArray(source)) continue;
+    for (const item of source) {
+      if (
+        !item.service.trim() &&
+        !item.description.trim() &&
+        item.unitPrice <= 0 &&
+        item.quantity <= 1
+      ) {
+        continue;
+      }
+      const key = `${item.service.trim().toLowerCase()}\0${item.description.trim().toLowerCase()}\0${item.unitPrice}\0${item.quantity}`;
+      if (keys.has(key)) continue;
+      keys.add(key);
+      merged.push({ ...item, id: merged.length + 1 });
+    }
+  }
+
+  if (merged.length > 0) return merged;
+
+  for (const source of sources) {
+    if (Array.isArray(source) && source.length > 0) return source;
+  }
+
+  return [{ id: 1, service: "", description: "", quantity: 1, unitPrice: 0 }];
+}
+
+function combineStackLines(
+  ...sources: (DraftState["stack"] | undefined)[]
+): DraftState["stack"] {
+  const merged: ServiceItem[] = [];
+  const keys = new Set<string>();
+
+  for (const source of sources) {
+    if (!Array.isArray(source)) continue;
+    for (const item of source) {
+      if (
+        !item.service.trim() &&
+        !item.description.trim() &&
+        item.unitPrice <= 0 &&
+        !item.recurring
+      ) {
+        continue;
+      }
+      const key = `${item.service.trim().toLowerCase()}\0${item.description.trim().toLowerCase()}\0${item.unitPrice}\0${item.recurring ? 1 : 0}`;
+      if (keys.has(key)) continue;
+      keys.add(key);
+      merged.push({ ...item, id: merged.length + 2 });
+    }
+  }
+
+  return merged.length > 0
+    ? merged
+    : [{ id: 2, service: "", description: "", quantity: 1, unitPrice: 0 }];
+}
+
+function draftStateFromQuoteSnapshot(snapshot: unknown): DraftState | null {
+  if (!snapshot || typeof snapshot !== "object") return null;
+  const row = snapshot as {
+    docType?: DraftState["docType"];
+    taxRate?: number;
+    discountPercent?: number;
+    client?: Partial<DraftState["client"]>;
+    notes?: string;
+    services?: Array<{
+      service?: string;
+      description?: string;
+      quantity?: number;
+      unitPriceCents?: number;
+    }>;
+    labor?: { title?: string; hours?: number; rateCents?: number };
+    stack?: Array<{
+      service?: string;
+      description?: string;
+      quantity?: number;
+      unitPriceCents?: number;
+      recurring?: boolean;
+    }>;
+    systems?: Array<{
+      title?: string;
+      description?: string;
+      hours?: number;
+      rateCents?: number;
+    }>;
+  };
+
+  const base = createDefaultState(row.docType === "Invoice" ? "Invoice" : "Quote");
+  const services = (row.services ?? []).map((item, index) => ({
+    id: index + 1,
+    service: String(item.service ?? ""),
+    description: String(item.description ?? ""),
+    quantity: Number(item.quantity) || 1,
+    unitPrice: Number(item.unitPriceCents ?? 0) / 100,
+  }));
+  const stack = (row.stack ?? []).map((item, index) => ({
+    id: index + 2,
+    service: String(item.service ?? ""),
+    description: String(item.description ?? ""),
+    quantity: Number(item.quantity) || 1,
+    unitPrice: Number(item.unitPriceCents ?? 0) / 100,
+    recurring: item.recurring === true,
+  }));
+  const systems = (row.systems ?? []).map((line, index) => ({
+    id: index + 1,
+    title: String(line.title ?? ""),
+    description: String(line.description ?? ""),
+    hours: Number(line.hours ?? 0),
+    rate: Number(line.rateCents ?? 0) / 100,
+  }));
+
+  const hasStack = serviceLineScore(stack as DraftState["services"]) > 0;
+  const hasSystems =
+    systems.filter((line) => line.title.trim() || line.description.trim()).length >
+    0;
+
+  if (
+    serviceLineScore(services) === 0 &&
+    !hasStack &&
+    !hasSystems &&
+    !row.client?.clientName
+  ) {
+    return null;
+  }
+
+  return {
+    ...base,
+    docType: row.docType === "Invoice" ? "Invoice" : "Quote",
+    taxRate: Number(row.taxRate ?? base.taxRate),
+    discountPercent: Number(row.discountPercent ?? base.discountPercent ?? 0),
+    client: { ...base.client, ...(row.client ?? {}) },
+    services: services.length > 0 ? services : base.services,
+    stack: hasStack ? stack : base.stack,
+    systems: hasSystems ? systems : base.systems,
+    laborTitle: String(row.labor?.title ?? ""),
+    laborHours: Number(row.labor?.hours ?? 0),
+    laborRate: Number(row.labor?.rateCents ?? 0) / 100,
+    notes: String(row.notes ?? ""),
+  };
+}
+
+async function fetchCrmQuoteSnapshotState(
+  opportunityId: string
+): Promise<DraftState | null> {
+  const response = await fetch(
+    `/api/crm/quotes?opportunityId=${encodeURIComponent(opportunityId)}&includeSnapshot=1`,
+    { cache: "no-store" }
+  );
+  if (!response.ok) return null;
+  const body = (await response.json().catch(() => ({}))) as {
+    latestSnapshot?: unknown;
+  };
+  return draftStateFromQuoteSnapshot(body.latestSnapshot);
+}
 
 export interface SyncPayload {
   drafts?: SavedDraft[];
@@ -106,6 +285,7 @@ export function draftStateToSyncRecords(
       issueDate: state.client.issueDate,
       dueDate: state.client.dueDate,
       taxRate: state.taxRate,
+      discountPercent: state.discountPercent ?? 0,
       deposit: state.deposit ?? 0,
       amountPaid: state.amountPaid ?? 0,
       draftId: docId,
@@ -254,6 +434,68 @@ export async function fetchRecordById(id: string) {
   return response.json() as Promise<{ record: StoredRecord }>;
 }
 
+function filledServiceLines(services: DraftState["services"] | undefined): number {
+  return (services ?? []).filter(
+    (item) =>
+      item.service.trim() || item.description.trim() || item.unitPrice > 0 || item.quantity > 1
+  ).length;
+}
+
+function filledStackLines(stack: DraftState["stack"] | undefined): number {
+  return (stack ?? []).filter(
+    (item) =>
+      item.service.trim() || item.description.trim() || item.unitPrice > 0 || item.quantity > 1
+  ).length;
+}
+
+function filledSystemLines(
+  systems: DraftState["systems"] | undefined,
+  state: DraftState
+): number {
+  const lines = systems?.length ? systems : systemLines(state);
+  return lines.filter(
+    (line) =>
+      line.title.trim() ||
+      line.description.trim() ||
+      line.hours > 0 ||
+      line.rate > 0
+  ).length;
+}
+
+export function mergeDraftStates(primary: DraftState, secondary: DraftState): DraftState {
+  const services = combineServiceLines(primary.services, secondary.services);
+  const stack = combineStackLines(primary.stack, secondary.stack);
+  const systems =
+    filledSystemLines(secondary.systems, secondary) >
+    filledSystemLines(primary.systems, primary)
+      ? secondary.systems
+      : primary.systems ?? secondary.systems;
+
+  return {
+    ...primary,
+    docType: secondary.docType || primary.docType,
+    taxRate: secondary.taxRate ?? primary.taxRate,
+    discountPercent:
+      normalizeDiscountPercent(secondary.discountPercent) > 0
+        ? normalizeDiscountPercent(secondary.discountPercent)
+        : normalizeDiscountPercent(primary.discountPercent),
+    client: { ...primary.client, ...secondary.client },
+    services: services ?? primary.services,
+    stack: stack ?? primary.stack,
+    systems,
+    laborTitle: secondary.laborTitle.trim() || primary.laborTitle,
+    laborHours: secondary.laborHours || primary.laborHours,
+    laborRate: secondary.laborRate || primary.laborRate,
+    deposit: secondary.deposit ?? primary.deposit,
+    amountPaid: secondary.amountPaid ?? primary.amountPaid,
+    notes:
+      secondary.notes.trim().length >= primary.notes.trim().length
+        ? secondary.notes
+        : primary.notes,
+    catalogClientId: secondary.catalogClientId ?? primary.catalogClientId,
+  };
+}
+
 function docIdFromRecord(record: StoredRecord): string | null {
   if (record.data.draftId) return String(record.data.draftId);
   if (record.data.documentId) return String(record.data.documentId);
@@ -334,17 +576,38 @@ export function reconstructDraftStateFromBundle(
       return Number(aSuffix) - Number(bSuffix);
     });
 
-  const services: DraftState["services"] = lineRecords.length
-    ? lineRecords.map((entry, index) => ({
-        id: Number(entry.data.id) || index + 1,
-        service: String(entry.data.service ?? ""),
-        description: String(entry.data.description ?? ""),
-        quantity: Number(entry.data.quantity) || 1,
-        unitPrice: Number(entry.data.unitPrice) || 0,
-      }))
-    : Array.isArray((docData.state as DraftState | undefined)?.services)
-      ? ((docData.state as DraftState).services ?? [])
-      : [];
+  const embeddedState =
+    docData.state && typeof docData.state === "object"
+      ? (docData.state as DraftState)
+      : undefined;
+
+  const servicesFromLines = lineRecords.map((entry, index) => ({
+    id: Number(entry.data.id) || index + 1,
+    service: String(entry.data.service ?? ""),
+    description: String(entry.data.description ?? ""),
+    quantity: Number(entry.data.quantity) || 1,
+    unitPrice: Number(entry.data.unitPrice) || 0,
+    recurring:
+      entry.data.recurring === true
+        ? true
+        : entry.data.recurring === false
+          ? false
+          : undefined,
+  }));
+
+  const draftRecord = bundle.find((entry) => entry.id === `draft-${docId}`);
+  const draftEmbedded =
+    draftRecord?.data.state && typeof draftRecord.data.state === "object"
+      ? (draftRecord.data.state as DraftState)
+      : undefined;
+
+  const services = combineServiceLines(
+    embeddedState?.services,
+    servicesFromLines,
+    draftEmbedded?.services
+  );
+
+  const stack = combineStackLines(embeddedState?.stack, draftEmbedded?.stack);
 
   const laborRecord = bundle.find((entry) => entry.id === `labor-${docId}`);
   const notesRecord = bundle.find((entry) => entry.id === `notes-${docId}`);
@@ -352,23 +615,47 @@ export function reconstructDraftStateFromBundle(
   return {
     docType,
     taxRate: Number(docData.taxRate ?? 8),
+    discountPercent: Number(
+      docData.discountPercent ??
+        embeddedState?.discountPercent ??
+        draftEmbedded?.discountPercent ??
+        0
+    ),
     client,
-    services: services.length
-      ? services
-      : [{ id: 1, service: "", description: "", quantity: 1, unitPrice: 0 }],
-    stack:
-      Array.isArray((docData.state as DraftState | undefined)?.stack) &&
-      ((docData.state as DraftState).stack?.length ?? 0) > 0
-        ? (docData.state as DraftState).stack
-        : [{ id: 2, service: "", description: "", quantity: 1, unitPrice: 0 }],
-    systems: parseStoredSystems(laborRecord?.data.systems) ??
-      parseStoredSystems((docData.state as DraftState | undefined)?.systems),
-    laborTitle: String(laborRecord?.data.title ?? laborRecord?.data.laborTitle ?? ""),
-    laborHours: Number(laborRecord?.data.hours ?? laborRecord?.data.laborHours ?? 0),
-    laborRate: Number(laborRecord?.data.rate ?? laborRecord?.data.laborRate ?? 0),
+    services,
+    stack,
+    systems:
+      parseStoredSystems(laborRecord?.data.systems) ??
+      parseStoredSystems(embeddedState?.systems) ??
+      parseStoredSystems(draftEmbedded?.systems),
+    laborTitle: String(
+      laborRecord?.data.title ??
+        laborRecord?.data.laborTitle ??
+        embeddedState?.laborTitle ??
+        draftEmbedded?.laborTitle ??
+        ""
+    ),
+    laborHours: Number(
+      laborRecord?.data.hours ??
+        laborRecord?.data.laborHours ??
+        embeddedState?.laborHours ??
+        draftEmbedded?.laborHours ??
+        0
+    ),
+    laborRate: Number(
+      laborRecord?.data.rate ??
+        laborRecord?.data.laborRate ??
+        embeddedState?.laborRate ??
+        draftEmbedded?.laborRate ??
+        0
+    ),
     deposit: Number(docData.deposit ?? 0),
     amountPaid: Number(docData.amountPaid ?? 0),
-    notes: String(notesRecord?.data.notes ?? ""),
+    notes: String(
+      notesRecord?.data.notes ??
+        (docData.state as DraftState | undefined)?.notes ??
+        ""
+    ),
     catalogClientId: docData.catalogClientId
       ? String(docData.catalogClientId)
       : undefined,
@@ -387,16 +674,6 @@ export async function fetchDocumentBundle(docId: string): Promise<StoredRecord[]
 export async function resolveDraftStateForOpen(
   record: StoredRecord
 ): Promise<{ state: DraftState; draftId: string } | null> {
-  const embeddedState = record.data.state;
-  if (embeddedState && typeof embeddedState === "object") {
-    const draftId = docIdFromRecord(record);
-    if (!draftId) return null;
-    return {
-      state: embeddedState as DraftState,
-      draftId,
-    };
-  }
-
   if (record.binId === "drafts" && record.data.state) {
     return {
       state: record.data.state as DraftState,
@@ -409,30 +686,37 @@ export async function resolveDraftStateForOpen(
   const draftId = docIdFromRecord(record);
   if (!draftId) return null;
 
-  try {
-    const { record: draftRecord } = await fetchRecordById(`draft-${draftId}`);
-    if (draftRecord?.data.state) {
-      return {
-        state: draftRecord.data.state as DraftState,
-        draftId,
-      };
-    }
-  } catch {
-    // Draft was removed after finalize — reconstruct from related records.
-  }
+  let merged: DraftState | null = null;
 
   if (record.binId === "documents" || record.binId === "quotes") {
     try {
       const bundle = await fetchDocumentBundle(draftId);
       const docRecord =
         bundle.find((entry) => entry.id === record.id) ?? record;
-      const state = reconstructDraftStateFromBundle(draftId, docRecord, bundle);
-      if (state) {
-        return { state, draftId };
-      }
+      merged = reconstructDraftStateFromBundle(draftId, docRecord, bundle);
     } catch {
-      return null;
+      // Bundle may be missing; fall back to embedded or draft records.
     }
+  }
+
+  try {
+    const { record: draftRecord } = await fetchRecordById(`draft-${draftId}`);
+    if (draftRecord?.data.state) {
+      const draftState = draftRecord.data.state as DraftState;
+      merged = merged ? mergeDraftStates(merged, draftState) : draftState;
+    }
+  } catch {
+    // Draft was removed after finalize — reconstruct from related records.
+  }
+
+  const embeddedState = record.data.state;
+  if (embeddedState && typeof embeddedState === "object") {
+    const embedded = embeddedState as DraftState;
+    merged = merged ? mergeDraftStates(merged, embedded) : embedded;
+  }
+
+  if (merged) {
+    return { state: merged, draftId };
   }
 
   return null;
@@ -456,6 +740,18 @@ export function clearAdminReturnPath(): void {
   sessionStorage.removeItem(ADMIN_RETURN_KEY);
 }
 
+export function primeOpenedSubmission(payload: {
+  state: DraftState;
+  draftId: string;
+}): void {
+  openedSubmissionMemory = payload;
+  openedSubmissionPending = payload;
+  if (typeof window !== "undefined") {
+    sessionStorage.setItem(OPEN_SUBMISSION_KEY, JSON.stringify(payload));
+  }
+  saveDraftToLibrary(payload.state, payload.draftId);
+}
+
 export async function openSubmissionInEditor(
   record: StoredRecord
 ): Promise<boolean> {
@@ -463,8 +759,7 @@ export async function openSubmissionInEditor(
   if (!resolved) return false;
 
   storeAdminReturnPath();
-  sessionStorage.setItem(OPEN_SUBMISSION_KEY, JSON.stringify(resolved));
-  saveDraftToLibrary(resolved.state, resolved.draftId);
+  primeOpenedSubmission(resolved);
   return true;
 }
 
@@ -473,14 +768,96 @@ export function loadOpenedSubmission(): {
   draftId: string;
 } | null {
   if (typeof window === "undefined") return null;
+
+  if (openedSubmissionPending) {
+    return openedSubmissionPending;
+  }
+
+  if (openedSubmissionMemory) {
+    openedSubmissionPending = openedSubmissionMemory;
+    return openedSubmissionPending;
+  }
+
   const raw = sessionStorage.getItem(OPEN_SUBMISSION_KEY);
   if (!raw) return null;
-  sessionStorage.removeItem(OPEN_SUBMISSION_KEY);
+
   try {
-    return JSON.parse(raw) as { state: DraftState; draftId: string };
+    const parsed = JSON.parse(raw) as { state: DraftState; draftId: string };
+    openedSubmissionMemory = parsed;
+    openedSubmissionPending = parsed;
+    return parsed;
   } catch {
     return null;
   }
+}
+
+export function clearOpenedSubmission(): void {
+  openedSubmissionMemory = null;
+  openedSubmissionPending = null;
+  if (typeof window !== "undefined") {
+    sessionStorage.removeItem(OPEN_SUBMISSION_KEY);
+  }
+}
+
+function recordMatchesOpportunity(record: StoredRecord, opportunityId: string): boolean {
+  if (record.id === `quote-${opportunityId}` || record.id === `doc-${opportunityId}`) {
+    return true;
+  }
+  if (String(record.data.opportunityId ?? "") === opportunityId) return true;
+  if (String(record.data.draftId ?? "") === opportunityId) return true;
+  return record.id.endsWith(opportunityId);
+}
+
+export async function fetchJobLinkedDocument(opportunityId: string) {
+  const resolvedDocs: Array<{ state: DraftState; draftId: string }> = [];
+
+  const consider = (resolved: { state: DraftState; draftId: string } | null) => {
+    if (resolved?.state) resolvedDocs.push(resolved);
+  };
+
+  for (const id of [
+    `quote-${opportunityId}`,
+    `doc-${opportunityId}`,
+    `draft-${opportunityId}`,
+  ]) {
+    try {
+      const { record } = await fetchRecordById(id);
+      consider(await resolveDraftStateForOpen(record));
+    } catch {
+      // Try the next linked record id.
+    }
+  }
+
+  for (const binId of ["quotes", "documents", "drafts"] as const) {
+    try {
+      const body = (await fetchBinRecords(binId)) as { records?: StoredRecord[] };
+      for (const record of body.records ?? []) {
+        if (!recordMatchesOpportunity(record, opportunityId)) continue;
+        consider(await resolveDraftStateForOpen(record));
+      }
+    } catch {
+      // Bin scan is best-effort.
+    }
+  }
+
+  const crmState = await fetchCrmQuoteSnapshotState(opportunityId);
+  if (crmState) {
+    resolvedDocs.push({ state: crmState, draftId: opportunityId });
+  }
+
+  if (resolvedDocs.length === 0) return null;
+
+  let draftId = opportunityId;
+  let state = resolvedDocs[0].state;
+  draftId = resolvedDocs[0].draftId || draftId;
+
+  for (let index = 1; index < resolvedDocs.length; index += 1) {
+    const next = resolvedDocs[index];
+    draftId = draftId || next.draftId || opportunityId;
+    state = mergeDraftStates(state, next.state);
+  }
+
+  return { state, draftId };
 }
 
 export async function finalizeCompletedInvoice(
@@ -736,6 +1113,22 @@ export async function upsertStorageRecord(input: {
   });
   if (!response.ok) throw new Error("Failed to save record");
   return response.json() as Promise<{ record: StoredRecord }>;
+}
+
+export async function persistBinListOrder(records: StoredRecord[]) {
+  if (records.length === 0) return;
+  await Promise.all(
+    records.map((record, index) =>
+      upsertStorageRecord({
+        id: record.id,
+        binId: record.binId,
+        label: record.label,
+        source: record.source,
+        data: { ...record.data, listSortOrder: index },
+      })
+    )
+  );
+  notifyStorageChanged();
 }
 
 export async function seedDemoDatabase(): Promise<SyncResult> {

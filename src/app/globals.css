@@ -74,6 +74,15 @@ body {
   margin-inline: auto;
 }
 
+/* On-screen preview: height follows content (no letter-page dead space). */
+.paper-letter.paper-fit {
+  min-height: 0;
+}
+
+.paper-letter.paper-fit .paper-inner {
+  padding-bottom: 0.3in;
+}
+
 .paper-flow {
   display: flow-root;
 }
@@ -879,7 +888,7 @@ select.field-table {
 }
 
 .admin-metric-detail {
-  @apply mt-0.5 text-[11px] leading-tight text-zinc-500;
+  @apply mt-1 text-[11px] font-medium tabular-nums leading-tight text-zinc-500;
 }
 
 .admin-metric-bar-track {
@@ -968,23 +977,23 @@ select.field-table {
 
 /* ── Balance breakdown donut ── */
 .admin-balance-card {
-  @apply relative overflow-hidden rounded-xl border border-amber-200/35 bg-gradient-to-br from-amber-50/70 via-white to-zinc-50/90 shadow-[0_1px_2px_rgba(0,0,0,0.04),0_8px_24px_-12px_rgba(251,191,36,0.25)];
+  @apply relative isolate overflow-hidden rounded-xl border border-amber-200/35 bg-gradient-to-br from-amber-50/70 via-white to-zinc-50/90 shadow-[0_1px_2px_rgba(0,0,0,0.04),0_8px_24px_-12px_rgba(251,191,36,0.25)];
 }
 
 .admin-balance-card-glow {
-  @apply pointer-events-none absolute rounded-full opacity-40 blur-3xl;
+  @apply pointer-events-none absolute rounded-full opacity-25 blur-2xl;
 }
 
 .admin-balance-card-glow-amber {
-  @apply -right-6 -top-8 h-24 w-24 bg-amber-300/80;
+  @apply -right-4 -top-6 h-20 w-20 bg-amber-300/70;
 }
 
 .admin-balance-card-glow-emerald {
-  @apply -bottom-10 -left-6 h-20 w-20 bg-emerald-300/60;
+  @apply -bottom-6 -left-4 h-16 w-16 bg-emerald-300/50;
 }
 
 .admin-balance-card-body {
-  @apply relative z-[1] p-5;
+  @apply relative z-[1] p-5 pb-6;
 }
 
 .admin-balance-card-header {
@@ -1009,6 +1018,18 @@ select.field-table {
 
 .admin-balance-card .balance-breakdown-donut-mt {
   @apply mt-5;
+}
+
+.admin-balance-card .balance-breakdown-donut {
+  @apply flex-col items-stretch gap-4;
+}
+
+.admin-balance-card .balance-breakdown-chart {
+  @apply mx-auto;
+}
+
+.admin-balance-card .balance-breakdown-legend {
+  @apply w-full min-w-0 max-w-none sm:min-w-0;
 }
 
 .balance-breakdown-donut {
@@ -1052,7 +1073,7 @@ select.field-table {
 }
 
 .balance-legend-row-hovered {
-  @apply ring-2 ring-zinc-300/80 ring-offset-1;
+  @apply ring-2 ring-inset ring-zinc-300/80;
 }
 
 .balance-breakdown-legend {
@@ -1060,7 +1081,7 @@ select.field-table {
 }
 
 .balance-legend-row {
-  @apply flex items-center justify-between gap-2 rounded-md border px-3 py-1.5;
+  @apply flex min-w-0 flex-wrap items-center justify-between gap-x-2 gap-y-0.5 rounded-md border px-2.5 py-1.5 sm:px-3;
 }
 
 .balance-legend-row-open {
@@ -1073,6 +1094,10 @@ select.field-table {
 
 .balance-legend-row-overdue {
   @apply border-rose-200/70 bg-rose-50/40;
+}
+
+.balance-legend-row-production {
+  @apply border-zinc-300/80 bg-zinc-100/50;
 }
 
 .balance-legend-row-zero {
@@ -1088,11 +1113,11 @@ select.field-table {
 }
 
 .balance-legend-label {
-  @apply text-[11px] font-semibold uppercase tracking-[0.08em] text-zinc-600;
+  @apply truncate text-[10px] font-semibold uppercase tracking-[0.06em] text-zinc-600 sm:text-[11px] sm:tracking-[0.08em];
 }
 
 .balance-legend-meta {
-  @apply flex shrink-0 items-baseline gap-1.5 tabular-nums;
+  @apply ml-auto flex min-w-0 flex-wrap items-baseline justify-end gap-x-1.5 gap-y-0 tabular-nums;
 }
 
 .balance-legend-count {
@@ -1104,7 +1129,7 @@ select.field-table {
 }
 
 .balance-legend-amount {
-  @apply text-[11px] font-semibold tabular-nums;
+  @apply whitespace-nowrap text-[10px] font-semibold tabular-nums sm:text-[11px];
 }
 
 .balance-legend-amount-active {
@@ -1438,7 +1463,8 @@ input[type="date"]::-webkit-calendar-picker-indicator {
     margin: 0;
   }
 
-  .paper-letter {
+  .paper-letter,
+  .paper-letter.paper-fit {
     width: 8.5in;
     height: auto;
     min-height: 11in;

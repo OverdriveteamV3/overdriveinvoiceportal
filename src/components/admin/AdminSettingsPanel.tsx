@@ -24,6 +24,14 @@ import {
 import type { StorageBackend } from "@/lib/storage/storageBackend";
 import type { IntegrationPublicView, IntegrationService } from "@/lib/integration-settings";
 import {
+  GMAIL_SMTP_DEFAULTS,
+  HOSTINGER_SMTP_DEFAULTS,
+  IMPROVMX_HELP_URL,
+  OVERDRIVE_ADMIN_EMAIL,
+  OVERDRIVE_CLIENT_SEND_EMAIL,
+  OVERDRIVE_CLIENT_SEND_FROM,
+} from "@/lib/overdrive-email";
+import {
   getStorageBackendLabel,
   isCloudStorageBackend,
 } from "@/lib/storage/storageBackend";
@@ -526,12 +534,29 @@ export default function AdminSettingsPanel({
       return;
     }
     if (service === "email") {
+      const gmailDefaults =
+        !view?.email.host ||
+        view.email.host.includes("gmail") ||
+        view.email.user?.includes("@gmail.com");
       setConfigDraft({
-        host: view?.email.host ?? "",
-        port: view?.email.port || "465",
-        user: view?.email.user ?? "",
+        host:
+          view?.email.host ||
+          (gmailDefaults ? GMAIL_SMTP_DEFAULTS.host : HOSTINGER_SMTP_DEFAULTS.host),
+        port:
+          view?.email.port ||
+          String(
+            gmailDefaults ? GMAIL_SMTP_DEFAULTS.port : HOSTINGER_SMTP_DEFAULTS.port
+          ),
+        user: view?.email.user || OVERDRIVE_CLIENT_SEND_EMAIL,
         pass: "",
-        secure: view?.email.secure === false ? "false" : "true",
+        secure:
+          view?.email.host && view.email.secure === false
+            ? "false"
+            : gmailDefaults
+              ? "false"
+              : view?.email.secure
+                ? "true"
+                : "true",
       });
     } else if (service === "stripe") {
       setConfigDraft({ secretKey: "" });
@@ -831,7 +856,7 @@ export default function AdminSettingsPanel({
                     <IntegrationTile
                       icon="mail"
                       title="Email"
-                      detail="Invoices from admin@overdriveio.com"
+                      detail={`Invoices from ${OVERDRIVE_CLIENT_SEND_EMAIL}`}
                       connected={integrationView ? integrationView.email.connected : emailConfigured}
                       configOpen={configService === "email"}
                       onConfigure={() => openIntegrationConfig("email")}
@@ -859,16 +884,41 @@ export default function AdminSettingsPanel({
                           <ConfigField label="Password" secret placeholder={integrationView?.email.hasPassword ? "Saved — leave blank to keep" : "Password"} value={configDraft.pass ?? ""} onChange={(value) => setConfigDraft((current) => ({ ...current, pass: value }))} />
                         </ConfigPanel>
                       ) : !(integrationView ? integrationView.email.connected : emailConfigured) ? (
-                        <SetupLines
-                          title="Hostinger SMTP variables"
-                          lines={[
-                            "SMTP_HOST=smtp.hostinger.com",
-                            "SMTP_PORT=465",
-                            "SMTP_SECURE=true",
-                            "SMTP_USER=admin@overdriveio.com",
-                            "SMTP_PASS=your email password",
-                          ]}
-                        />
+                        <div className="mt-3 space-y-3">
+                          <p className="text-xs text-zinc-500">
+                            ImprovMX forwards inbound mail only. Send outbound via Gmail (recommended) or a
+                            Hostinger mailbox.
+                          </p>
+                          <SetupLines
+                            title="Gmail SMTP (client sends)"
+                            lines={[
+                              `EMAIL_FROM=${OVERDRIVE_CLIENT_SEND_FROM}`,
+                              `SMTP_HOST=${GMAIL_SMTP_DEFAULTS.host}`,
+                              `SMTP_PORT=${GMAIL_SMTP_DEFAULTS.port}`,
+                              "SMTP_SECURE=false",
+                              `SMTP_USER=${OVERDRIVE_CLIENT_SEND_EMAIL}`,
+                              "SMTP_PASS=Google App Password",
+                            ]}
+                          />
+                          <SetupLines
+                            title="Or Hostinger mailbox"
+                            lines={[
+                              `SMTP_HOST=${HOSTINGER_SMTP_DEFAULTS.host}`,
+                              `SMTP_PORT=${HOSTINGER_SMTP_DEFAULTS.port}`,
+                              "SMTP_SECURE=true",
+                              `SMTP_USER=${OVERDRIVE_ADMIN_EMAIL}`,
+                              "SMTP_PASS=mailbox password",
+                            ]}
+                          />
+                          <a
+                            href={IMPROVMX_HELP_URL}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="text-xs font-medium text-zinc-600 underline"
+                          >
+                            ImprovMX DNS for overdriveio.com
+                          </a>
+                        </div>
                       ) : null}
                     </IntegrationTile>
                     <IntegrationTile

@@ -1,5 +1,13 @@
 import { NextResponse } from "next/server";
-import { archiveOpportunity, addTask, decideSubmission, savePipelineBoard, setOpportunityStage, updateSubmission } from "@/lib/crm/db";
+import {
+  addTask,
+  archiveOpportunity,
+  decideSubmission,
+  savePipelineBoard,
+  setOpportunityStage,
+  startOpportunityProduction,
+  updateSubmission,
+} from "@/lib/crm/db";
 import { crmError, requireCrmAdmin } from "@/lib/crm/http";
 import { isSalesStage } from "@/lib/crm/stages";
 
@@ -72,6 +80,7 @@ export async function POST(request: Request, { params }: Params) {
       if (!title || !name) {
         return NextResponse.json({ error: "Name and project title are required." }, { status: 400 });
       }
+      const estimatedValueCents = Number(body.estimatedValueCents);
       await updateSubmission({
         opportunityId: id,
         profileId: profile.profileId,
@@ -85,6 +94,12 @@ export async function POST(request: Request, { params }: Params) {
         email: String(body.email ?? ""),
         phone: String(body.phone ?? ""),
         website: String(body.website ?? ""),
+        address: String(body.address ?? ""),
+        socialHandle: String(body.social ?? body.socialHandle ?? ""),
+        socialPlatform: String(body.socialPlatform ?? ""),
+        ...(Number.isFinite(estimatedValueCents) && estimatedValueCents > 0
+          ? { estimatedValueCents: Math.round(estimatedValueCents) }
+          : {}),
       });
     } else if (body.action === "pipeline") {
       await savePipelineBoard({
@@ -109,6 +124,14 @@ export async function POST(request: Request, { params }: Params) {
         body: task,
         dueOn: body.dueOn || null,
       });
+    } else if (body.action === "startProduction") {
+      const result = await startOpportunityProduction({
+        profileId: profile.profileId,
+        opportunityId: id,
+        actor: profile.username,
+        skipClientEmail: Boolean(body.skipClientEmail),
+      });
+      return NextResponse.json(result);
     } else {
       return NextResponse.json({ error: "Unknown action." }, { status: 400 });
     }

@@ -340,6 +340,14 @@ function drawBottomPanels(
       : []),
     ["Labor", moneyForPdf(totals.laborTotal)],
     ["Subtotal", moneyForPdf(totals.subtotal)],
+    ...(totals.discountAmount > 0
+      ? [
+          [
+            `Discount (${totals.discountPercent}%)`,
+            `-${moneyForPdf(totals.discountAmount)}`,
+          ] as [string, string],
+        ]
+      : []),
     [taxLabel, moneyForPdf(totals.taxAmount)],
     ["Total", moneyForPdf(totals.grandTotal), true],
   ];

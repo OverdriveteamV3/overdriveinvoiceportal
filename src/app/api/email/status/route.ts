@@ -1,18 +1,26 @@
 import { NextResponse } from "next/server";
+import { getAdminSessionProfile } from "@/lib/admin-auth-server";
 import {
-  hasEmailConfig,
-  hasResendConfig,
-  hasSmtpConfig,
-} from "@/lib/invoice-email-server";
+  OVERDRIVE_CLIENT_SEND_EMAIL,
+  gmailAppPasswordSetupError,
+  prefersGmailClientOutbound,
+} from "@/lib/overdrive-email";
+import { listSmtpMailboxCandidates } from "@/lib/integration-settings";
 
 export async function GET() {
-  const smtp = hasSmtpConfig();
-  const resend = hasResendConfig();
+  const profile = await getAdminSessionProfile();
+  if (!profile) {
+    return NextResponse.json({ error: "Unauthorized." }, { status: 401 });
+  }
+
+  const candidates = await listSmtpMailboxCandidates();
+  const gmail = prefersGmailClientOutbound();
+  const ready = candidates.length > 0;
 
   return NextResponse.json({
-    configured: hasEmailConfig(),
-    provider: smtp ? "smtp" : resend ? "resend" : null,
-    productionReady: smtp,
-    resendTestMode: resend && !smtp,
+    ready,
+    gmail,
+    sendAs: OVERDRIVE_CLIENT_SEND_EMAIL,
+    hint: ready ? null : gmail ? gmailAppPasswordSetupError() : "Email is not configured.",
   });
 }

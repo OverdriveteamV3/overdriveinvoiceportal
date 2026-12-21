@@ -38,7 +38,7 @@ async function makePreview(job: { id: string; file_version_id: string | null; at
     return;
   }
   const mime = String(version.mime_type);
-  const image = mime === "image/jpeg" || mime === "image/png" || mime === "image/webp" || mime === "image/gif";
+  const image = mime === "image/jpeg" || mime === "image/png" || mime === "image/webp" || mime === "image/gif" || mime === "image/heic" || mime === "image/heif";
   if (!image) {
     await supabase.from("storage_file_previews").insert({
       file_version_id: version.id,
@@ -59,8 +59,15 @@ async function makePreview(job: { id: string; file_version_id: string | null; at
   }
   const sharp = (await import("sharp")).default;
   const source = Buffer.from(await downloaded.data.arrayBuffer());
-  const thumb = await sharp(source, { limitInputPixels: 20_000_000 }).rotate().resize(160, 160, { fit: "inside", withoutEnlargement: true }).webp().toBuffer();
-  const medium = await sharp(source, { limitInputPixels: 20_000_000 }).rotate().resize(320, 320, { fit: "inside", withoutEnlargement: true }).webp().toBuffer();
+  let thumb: Buffer;
+  let medium: Buffer;
+  try {
+    thumb = await sharp(source, { limitInputPixels: 20_000_000 }).rotate().resize(160, 160, { fit: "inside", withoutEnlargement: true }).webp().toBuffer();
+    medium = await sharp(source, { limitInputPixels: 20_000_000 }).rotate().resize(320, 320, { fit: "inside", withoutEnlargement: true }).webp().toBuffer();
+  } catch {
+    await supabase.from("storage_jobs").update({ status: "failed", last_error: "preview_decode_failed", attempts: job.attempts + 1 }).eq("id", job.id);
+    return;
+  }
   const bytes = thumb.length + medium.length;
   const reserved = await supabase.rpc("storage_reserve_bytes", { p_account_id: account.storage_account_id, p_bytes: bytes });
   if (reserved.error) {

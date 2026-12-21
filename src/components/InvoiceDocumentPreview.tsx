@@ -3,6 +3,7 @@ import InvoicePaperHeader from "@/components/InvoicePaperHeader";
 import {
   calculateDraftTotals,
   formatMoney,
+  normalizeDiscountPercent,
   stackHasRecurring,
   systemLines,
   type DraftState,
@@ -57,17 +58,37 @@ export default function InvoiceDocumentPreview({
   state,
   previewId = "invoice-preview",
 }: InvoiceDocumentPreviewProps) {
-  const { docType, client, services, notes } = state;
+  const { docType, client, notes } = state;
+  const services = state.services.filter(
+    (item) =>
+      item.service.trim() || item.description.trim() || item.unitPrice > 0 || item.quantity > 1
+  );
+  const stackItems = (state.stack ?? []).filter(
+    (item) =>
+      item.service.trim() || item.description.trim() || item.unitPrice > 0 || item.recurring
+  );
   const laborLines = systemLines(state).filter(
     (line) => line.title.trim() || line.description.trim() || line.hours > 0 || line.rate > 0
   );
-  const { serviceSubtotal, stackSubtotal, recurringTotal, laborTotal, subtotal, taxAmount, grandTotal, deposit, balanceDue } =
-    calculateDraftTotals(state);
+  const {
+    serviceSubtotal,
+    stackSubtotal,
+    recurringTotal,
+    laborTotal,
+    subtotal,
+    discountPercent,
+    discountAmount,
+    taxAmount,
+    grandTotal,
+    deposit,
+    balanceDue,
+  } = calculateDraftTotals(state);
+  const displayDiscountPercent = normalizeDiscountPercent(discountPercent);
 
   const taxLabel = "Tax";
 
   return (
-    <article id={previewId} className="paper paper-letter">
+    <article id={previewId} className="paper paper-letter paper-fit">
       <div className="paper-inner">
         <InvoicePaperHeader
           docType={docType}
@@ -119,6 +140,24 @@ export default function InvoiceDocumentPreview({
                 value={formatDisplayDate(client.dueDate)}
                 compact
               />
+              <PreviewField
+                label="Tax Rate"
+                value={
+                  state.taxRate <= 0
+                    ? "None"
+                    : `${Number(state.taxRate.toFixed(2))}%`
+                }
+                compact
+              />
+              <PreviewField
+                label="Client discount"
+                value={
+                  displayDiscountPercent > 0
+                    ? `${displayDiscountPercent}%`
+                    : "None"
+                }
+                compact
+              />
             </div>
           </div>
           </div>
@@ -126,6 +165,7 @@ export default function InvoiceDocumentPreview({
 
         <div className="paper-divider" />
 
+        {services.length > 0 ? (
         <div>
           <p className="doc-heading section-accent-title mb-2">Line Items</p>
           <table className="line-items">
@@ -155,41 +195,42 @@ export default function InvoiceDocumentPreview({
             </tbody>
           </table>
         </div>
+        ) : null}
 
-        <div className="mt-1.5">
-          <p className="doc-heading section-accent-title mb-2">Stack</p>
-          <table className="line-items">
-            <thead>
-              <tr>
-                <th className="w-[24%]">Item</th>
-                <th className="w-[32%]">Description</th>
-                <th className="w-[16%]">Recurring</th>
-                <th className="w-[14%]">Rate</th>
-                <th className="w-[14%] text-right">Amount</th>
-              </tr>
-            </thead>
-            <tbody>
-              {(state.stack?.length
-                ? state.stack
-                : [{ id: 0, service: "", description: "", quantity: 1, unitPrice: 0 }]
-              ).map((item) => (
-                <tr key={item.id}>
-                  <td className="text-zinc-900">{item.service || "—"}</td>
-                  <td className="text-zinc-700">{item.description || "—"}</td>
-                  <td className="text-zinc-800">{item.recurring ? "Yes" : "No"}</td>
-                  <td className="tabular-nums text-zinc-800">
-                    {formatMoney(item.unitPrice)}
-                  </td>
-                  <td className="text-right font-medium tabular-nums text-zinc-800">
-                    {formatMoney(item.quantity * item.unitPrice)}
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-
-        <div className="paper-divider" />
+        {stackItems.length > 0 ? (
+          <>
+            <div className="mt-1.5">
+              <p className="doc-heading section-accent-title mb-2">Stack</p>
+              <table className="line-items">
+                <thead>
+                  <tr>
+                    <th className="w-[24%]">Item</th>
+                    <th className="w-[32%]">Description</th>
+                    <th className="w-[16%]">Recurring</th>
+                    <th className="w-[14%]">Rate</th>
+                    <th className="w-[14%] text-right">Amount</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {stackItems.map((item) => (
+                    <tr key={item.id}>
+                      <td className="text-zinc-900">{item.service || "—"}</td>
+                      <td className="text-zinc-700">{item.description || "—"}</td>
+                      <td className="text-zinc-800">{item.recurring ? "Yes" : "No"}</td>
+                      <td className="tabular-nums text-zinc-800">
+                        {formatMoney(item.unitPrice)}
+                      </td>
+                      <td className="text-right font-medium tabular-nums text-zinc-800">
+                        {formatMoney(item.quantity * item.unitPrice)}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+            <div className="paper-divider" />
+          </>
+        ) : null}
 
         <div className="grid gap-2 lg:grid-cols-2">
           {laborLines.length > 0 && (
@@ -199,11 +240,19 @@ export default function InvoiceDocumentPreview({
               </p>
               <div className="space-y-1.5">
                 {laborLines.map((line) => (
-                  <PreviewField
-                    key={line.id}
-                    label={line.title || "System"}
-                    value={`${line.hours || 0} hrs × ${formatMoney(line.rate)}`}
-                  />
+                  <div key={line.id}>
+                    <PreviewField
+                      label={line.title || "System"}
+                      value={`${line.hours || 0} hrs × ${formatMoney(line.rate)} · ${formatMoney(
+                        (line.hours || 0) * (line.rate || 0)
+                      )}`}
+                    />
+                    {line.description.trim() ? (
+                      <p className="mb-1.5 text-[11px] leading-relaxed text-zinc-600">
+                        {line.description}
+                      </p>
+                    ) : null}
+                  </div>
                 ))}
                 <div className="labor-total flex items-center justify-between rounded-md border border-zinc-200 bg-white px-3 py-1.5">
                   <div>
@@ -235,6 +284,12 @@ export default function InvoiceDocumentPreview({
               )}
               <SummaryRow label="Labor" value={formatMoney(laborTotal)} />
               <SummaryRow label="Subtotal" value={formatMoney(subtotal)} />
+              {discountAmount > 0 && (
+                <SummaryRow
+                  label={`Discount (${displayDiscountPercent}%)`}
+                  value={`−${formatMoney(discountAmount)}`}
+                />
+              )}
               <SummaryRow label={taxLabel} value={formatMoney(taxAmount)} />
               <SummaryRow label="Total" value={formatMoney(grandTotal)} />
               {deposit > 0 && (

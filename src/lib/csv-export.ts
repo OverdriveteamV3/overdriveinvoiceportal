@@ -206,6 +206,7 @@ function documentsCsv(records: StoredRecord[]): string {
     "issueDate",
     "dueDate",
     "taxRate",
+    "discountPercent",
     "deposit",
     "source",
     "createdAt",

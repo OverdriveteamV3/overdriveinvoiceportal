@@ -11,6 +11,17 @@ export const CONTACT_METHODS = ["Email", "Phone", "FaceTime", "Text"] as const;
 export type Mailbox = { address: string; type: "mailbox" | "alias" | "forwarding" };
 export type ReferenceLink = { url: string; note: string };
 export type TeamMember = { name: string; role: string; bio: string };
+export type QuoteMaterials = {
+  ownLogo: boolean;
+  logoName: string;
+  fileNames: string[];
+  fileIds?: string[];
+  needLogo: boolean;
+  needArtwork: boolean;
+  ownContent: boolean;
+  other: boolean;
+  otherNote: string;
+};
 
 export type QuoteIntake = {
   name: string;
@@ -35,6 +46,7 @@ export type QuoteIntake = {
   registrar: string;
   helpBuyDomain: boolean;
   preferredDomains: string[];
+  preferredEmails: string[];
   needsBusinessEmail: boolean;
   mailboxes: Mailbox[];
   responsive: { mobile: boolean; tablet: boolean; desktop: boolean };
@@ -73,6 +85,7 @@ export type QuoteIntake = {
     years: string;
     later: boolean;
   };
+  materials: QuoteMaterials;
   policyAccepted: boolean;
   typedName: string;
 };
@@ -116,6 +129,7 @@ export function emptyIntake(seed?: Partial<QuoteIntake>): QuoteIntake {
     registrar: "",
     helpBuyDomain: false,
     preferredDomains: ["", "", ""],
+    preferredEmails: ["", "", ""],
     needsBusinessEmail: false,
     mailboxes: [{ address: "", type: "mailbox" }],
     responsive: { mobile: true, tablet: true, desktop: true },
@@ -135,11 +149,7 @@ export function emptyIntake(seed?: Partial<QuoteIntake>): QuoteIntake {
     reviews: false,
     customFunction: "",
     palette: ["#151f24", "#0780f7", "#f4f6f8", "#ffffff"],
-    references: [
-      { url: "", note: "" },
-      { url: "", note: "" },
-      { url: "", note: "" },
-    ],
+    references: [{ url: "", note: "" }],
     pages: ["Home"],
     customPages: [],
     business: {
@@ -157,6 +167,17 @@ export function emptyIntake(seed?: Partial<QuoteIntake>): QuoteIntake {
       contact: "",
       years: "",
       later: false,
+    },
+    materials: {
+      ownLogo: false,
+      logoName: "",
+      fileNames: [],
+      fileIds: [],
+      needLogo: false,
+      needArtwork: false,
+      ownContent: false,
+      other: false,
+      otherNote: "",
     },
     policyAccepted: false,
     typedName: "",
@@ -202,6 +223,7 @@ export function mergeIntake(current: QuoteIntake, patch: Partial<QuoteIntake>): 
     ...patch,
     responsive: { ...current.responsive, ...patch.responsive },
     business: { ...current.business, ...patch.business },
+    materials: { ...current.materials, ...patch.materials },
     email: current.email || patch.email || "",
   };
 }
@@ -212,4 +234,76 @@ export function pageCount(intake: QuoteIntake): number {
 
 export function needsManualReview(intake: QuoteIntake): boolean {
   return intake.customFunction.trim().length >= 12;
+}
+
+function detailText(value: unknown): string {
+  return typeof value === "string" ? value.trim() : "";
+}
+
+export function quoteFormDetails(value: unknown): { label: string; value: string }[] {
+  if (!value || typeof value !== "object") return [];
+  const record = value as Record<string, unknown>;
+  const quoteForm = "projectName" in record || "preferredDomains" in record || "materials" in record;
+  if (!quoteForm) return [];
+  const intake = value as Partial<QuoteIntake>;
+  const rows: { label: string; value: string }[] = [];
+  const add = (label: string, raw: unknown) => {
+    rows.push({ label, value: detailText(raw) || "—" });
+  };
+  const choice = (label: string, raw: unknown) => {
+    rows.push({ label, value: raw === true ? "Yes" : "No" });
+  };
+  add("Name", intake.name);
+  add("Email", intake.email);
+  add("Phone", intake.phone);
+  add("Service", intake.service);
+  add("Project", intake.projectName);
+  add("How they heard about us", intake.heardAbout);
+  add("Description", intake.description);
+  add("Prefers", intake.preferredContact);
+  add("Timeline", intake.timeline);
+  add("Budget", intake.budget);
+  add("Target launch", intake.launchDate);
+  add("Goals", intake.goals);
+  add("Website", intake.website);
+  rows.push({
+    label: "Owns a domain",
+    value: intake.ownsDomain === "yes" ? "Yes" : intake.ownsDomain === "no" ? "No" : "—",
+  });
+  add("Domain", intake.domain);
+  const domains = Array.isArray(intake.preferredDomains) ? intake.preferredDomains : ["", "", ""];
+  for (let index = 0; index < Math.max(domains.length, 3); index += 1) {
+    add(`Preferred .com ${index + 1}`, domains[index]);
+  }
+  const emails = Array.isArray(intake.preferredEmails) ? intake.preferredEmails : ["", "", ""];
+  for (let index = 0; index < Math.max(emails.length, 3); index += 1) {
+    add(`Preferred email ${index + 1}`, emails[index]);
+  }
+  choice("Booking", intake.booking);
+  choice("Dashboard", intake.dashboard);
+  choice("Payments", intake.payments);
+  choice("SMS", intake.sms);
+  add("Custom function", intake.customFunction);
+  const references = (Array.isArray(intake.references) ? intake.references : [])
+    .map((item) => detailText(item?.url))
+    .filter(Boolean);
+  rows.push({ label: "Website references", value: references.join("\n") || "—" });
+  const business = intake.business && typeof intake.business === "object" ? intake.business : undefined;
+  choice("Business content later", business?.later);
+  add("Company", business?.companyName);
+  add("About", business?.about);
+  const materials = intake.materials && typeof intake.materials === "object" ? intake.materials : undefined;
+  choice("Has own logo", materials?.ownLogo);
+  const files = (Array.isArray(materials?.fileNames) ? materials.fileNames : [])
+    .map((name) => detailText(name))
+    .filter(Boolean);
+  rows.push({ label: "Uploaded files", value: files.join("\n") || detailText(materials?.logoName) || "—" });
+  choice("Needs a logo", materials?.needLogo);
+  choice("Needs artwork", materials?.needArtwork);
+  choice("Has own content", materials?.ownContent);
+  choice("Other materials", materials?.other);
+  add("Other materials note", materials?.otherNote);
+  rows.push({ label: "Onboarding policy", value: intake.policyAccepted ? "Accepted" : "—" });
+  add("Signed name", intake.typedName);
+  return rows;
 }

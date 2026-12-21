@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import AdminClientOnboardModal from "@/components/admin/AdminClientOnboardModal";
 import AdminClientsPanel from "@/components/admin/AdminClientsPanel";
 import AdminDashboardPanel from "@/components/admin/AdminDashboardPanel";
@@ -16,6 +16,7 @@ import AdminHeader from "@/components/admin/AdminHeader";
 import AdminIcon from "@/components/admin/AdminIcons";
 import AdminSidebar from "@/components/admin/AdminSidebar";
 import AdminCrmPanel from "@/components/admin/AdminCrmPanel";
+import { OPEN_PROJECT_ARCHIVE_EVENT } from "@/lib/crm/project-worklist";
 import StorageCloudPage from "@/components/storage/StorageCloudPage";
 import AdminTeamPanel from "@/components/admin/AdminTeamPanel";
 import {
@@ -40,6 +41,8 @@ import {
   getDocumentListRowMeta,
   isQuoteForClosedJob,
   opportunityIdFromRecord,
+  reorderDocumentBinRecords,
+  sortDocumentBinRecords,
   statusTabClass,
   type DocumentStatusFilter,
 } from "@/lib/document-list-meta";
@@ -53,6 +56,7 @@ import {
   deleteStoredRecord,
   fetchBinRecords,
   fetchBinSummaries,
+  persistBinListOrder,
   STORAGE_CHANGED_EVENT,
   storeAdminReturnPath,
 } from "@/lib/storage/dbClient";
@@ -121,6 +125,9 @@ export default function AdminDataBinsPanel({
   const [quoteHeat, setQuoteHeat] = useState<Record<string, number>>({});
   const [lostReload, setLostReload] = useState(0);
   const [returningId, setReturningId] = useState<string | null>(null);
+  const draggingRecordId = useRef<string | null>(null);
+  const [dragOverRecordId, setDragOverRecordId] = useState<string | null>(null);
+  const [savingDocumentOrder, setSavingDocumentOrder] = useState(false);
 
   const selectedBin = isDataBinView(activeView) ? activeView : null;
 
@@ -188,13 +195,18 @@ export default function AdminDataBinsPanel({
     return [];
   }, [selectedBin]);
 
+  const sortedBinRecords = useMemo(() => {
+    if (!selectedBin || !isDocumentBin(selectedBin)) return records;
+    return sortDocumentBinRecords(records);
+  }, [records, selectedBin]);
+
   const filteredDocumentRecords = useMemo(() => {
     if (!selectedBin || !isDocumentBin(selectedBin)) return records;
-    return records.filter((record) => {
+    return sortedBinRecords.filter((record) => {
       if (isQuoteForClosedJob(record, lostOpportunityIds)) return false;
       return documentMatchesStatusFilter(record, documentFilter, lostOpportunityIds);
     });
-  }, [documentFilter, lostOpportunityIds, records, selectedBin]);
+  }, [documentFilter, lostOpportunityIds, selectedBin, sortedBinRecords]);
 
   const documentListTotal = useMemo(() => {
     if (selectedBin !== "drafts" && selectedBin !== "quotes" && selectedBin !== "documents") return 0;
@@ -218,15 +230,55 @@ export default function AdminDataBinsPanel({
   useEffect(() => {
     function onStorageChanged() {
       void loadBins();
+      if (activeView === "home") {
+        router.refresh();
+      }
     }
     window.addEventListener(STORAGE_CHANGED_EVENT, onStorageChanged);
     return () => window.removeEventListener(STORAGE_CHANGED_EVENT, onStorageChanged);
-  }, [loadBins]);
+  }, [loadBins, activeView, router]);
 
   const loadRecords = useCallback(async (binId: DataBinId) => {
     const data = await fetchBinRecords(binId);
     setRecords(data.records);
   }, []);
+
+  const commitDocumentOrder = useCallback(
+    async (draggedId: string, targetId: string) => {
+      if (
+        !selectedBin ||
+        !isDocumentBin(selectedBin) ||
+        draggedId === targetId ||
+        savingDocumentOrder
+      ) {
+        return;
+      }
+      const visibleIds = filteredDocumentRecords.map((record) => record.id);
+      const nextSorted = reorderDocumentBinRecords(
+        sortedBinRecords,
+        visibleIds,
+        draggedId,
+        targetId
+      );
+      setRecords(nextSorted);
+      setSavingDocumentOrder(true);
+      try {
+        await persistBinListOrder(nextSorted);
+      } catch {
+        setMessage("Could not save list order. Reloading…");
+        await loadRecords(selectedBin);
+      } finally {
+        setSavingDocumentOrder(false);
+      }
+    },
+    [
+      filteredDocumentRecords,
+      loadRecords,
+      savingDocumentOrder,
+      selectedBin,
+      sortedBinRecords,
+    ]
+  );
 
   const refresh = useCallback(async () => {
     if (!selectedBin) return;
@@ -517,6 +569,11 @@ export default function AdminDataBinsPanel({
                     ))}
                   </div>
                 ) : null}
+                {selectedBin && isDocumentBin(selectedBin) ? (
+                  <p className="mt-2 text-xs text-zinc-500">
+                    Drag the grip to reorder{selectedBin === "documents" ? " invoices" : ""}.
+                  </p>
+                ) : null}
               </div>
               <div className="flex shrink-0 items-center gap-4">
                 {activeView === "drafts" || activeView === "quotes" || activeView === "documents" ? (
@@ -551,6 +608,14 @@ export default function AdminDataBinsPanel({
                     className="btn shrink-0 text-xs"
                   >
                     {activeView === "documents" ? "+ New invoice" : "+ New quote"}
+                  </button>
+                ) : activeView === "projects" ? (
+                  <button
+                    type="button"
+                    className="btn-outline shrink-0 text-xs"
+                    onClick={() => window.dispatchEvent(new CustomEvent(OPEN_PROJECT_ARCHIVE_EVENT))}
+                  >
+                    Finished jobs
                   </button>
                 ) : null}
               </div>
@@ -639,8 +704,49 @@ export default function AdminDataBinsPanel({
                     return (
                       <li
                         key={record.id}
-                        className="admin-client-row group flex items-center gap-1"
+                        onDragOver={(event) => {
+                          event.preventDefault();
+                          event.dataTransfer.dropEffect = "move";
+                          setDragOverRecordId(record.id);
+                        }}
+                        onDragLeave={() => {
+                          setDragOverRecordId((current) =>
+                            current === record.id ? null : current
+                          );
+                        }}
+                        onDrop={(event) => {
+                          event.preventDefault();
+                          setDragOverRecordId(null);
+                          const id =
+                            event.dataTransfer.getData("text/plain") ||
+                            draggingRecordId.current;
+                          draggingRecordId.current = null;
+                          if (id) void commitDocumentOrder(id, record.id);
+                        }}
+                        className={`admin-client-row group flex items-center gap-1 transition ${
+                          dragOverRecordId === record.id
+                            ? "ring-2 ring-inset ring-zinc-900/15"
+                            : ""
+                        } ${savingDocumentOrder ? "pointer-events-none opacity-80" : ""}`}
                       >
+                        <button
+                          type="button"
+                          draggable={!savingDocumentOrder}
+                          aria-label={`Drag to reorder ${record.label}`}
+                          onClick={(event) => event.stopPropagation()}
+                          onDragStart={(event) => {
+                            draggingRecordId.current = record.id;
+                            event.dataTransfer.setData("text/plain", record.id);
+                            event.dataTransfer.effectAllowed = "move";
+                          }}
+                          onDragEnd={() => {
+                            draggingRecordId.current = null;
+                            setDragOverRecordId(null);
+                          }}
+                          className="ml-1 inline-flex h-8 w-7 shrink-0 cursor-grab items-center justify-center rounded-md text-zinc-400 hover:bg-zinc-100 hover:text-zinc-700 active:cursor-grabbing"
+                        >
+                          <AdminIcon name="grip" size={14} />
+                        </button>
                         <button
                           type="button"
                           onClick={() => setSelectedDocument(record)}
