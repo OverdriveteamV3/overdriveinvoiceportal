@@ -254,12 +254,16 @@ export default function AdminDataBinsPanel({
         return;
       }
       const visibleIds = filteredDocumentRecords.map((record) => record.id);
-      const nextSorted = reorderDocumentBinRecords(
+      const reordered = reorderDocumentBinRecords(
         sortedBinRecords,
         visibleIds,
         draggedId,
         targetId
       );
+      const nextSorted = reordered.map((record, index) => ({
+        ...record,
+        data: { ...record.data, listSortOrder: index },
+      }));
       setRecords(nextSorted);
       setSavingDocumentOrder(true);
       try {
@@ -688,7 +692,13 @@ export default function AdminDataBinsPanel({
                     </p>
                   </div>
                 ) : (
-                <ul className="space-y-2">
+                <ul
+                  className="space-y-2"
+                  onDragOver={(event) => {
+                    event.preventDefault();
+                    event.dataTransfer.dropEffect = "move";
+                  }}
+                >
                   {filteredDocumentRecords.map((record) => {
                     const rowMeta = getDocumentListRowMeta(record, lostOpportunityIds);
                     const opportunityId = opportunityIdFromRecord(record);
@@ -704,6 +714,10 @@ export default function AdminDataBinsPanel({
                     return (
                       <li
                         key={record.id}
+                        onDragEnter={(event) => {
+                          event.preventDefault();
+                          setDragOverRecordId(record.id);
+                        }}
                         onDragOver={(event) => {
                           event.preventDefault();
                           event.dataTransfer.dropEffect = "move";
@@ -718,6 +732,9 @@ export default function AdminDataBinsPanel({
                           event.preventDefault();
                           setDragOverRecordId(null);
                           const id =
+                            event.dataTransfer.getData(
+                              "application/x-overdrive-record-id"
+                            ) ||
                             event.dataTransfer.getData("text/plain") ||
                             draggingRecordId.current;
                           draggingRecordId.current = null;
@@ -729,24 +746,30 @@ export default function AdminDataBinsPanel({
                             : ""
                         } ${savingDocumentOrder ? "pointer-events-none opacity-80" : ""}`}
                       >
-                        <button
-                          type="button"
+                        <span
+                          role="button"
+                          tabIndex={0}
                           draggable={!savingDocumentOrder}
                           aria-label={`Drag to reorder ${record.label}`}
-                          onClick={(event) => event.stopPropagation()}
+                          onKeyDown={(event) => event.stopPropagation()}
                           onDragStart={(event) => {
                             draggingRecordId.current = record.id;
+                            event.dataTransfer.clearData();
                             event.dataTransfer.setData("text/plain", record.id);
+                            event.dataTransfer.setData(
+                              "application/x-overdrive-record-id",
+                              record.id
+                            );
                             event.dataTransfer.effectAllowed = "move";
                           }}
                           onDragEnd={() => {
                             draggingRecordId.current = null;
                             setDragOverRecordId(null);
                           }}
-                          className="ml-1 inline-flex h-8 w-7 shrink-0 cursor-grab items-center justify-center rounded-md text-zinc-400 hover:bg-zinc-100 hover:text-zinc-700 active:cursor-grabbing"
+                          className="ml-1 inline-flex h-8 w-7 shrink-0 cursor-grab select-none items-center justify-center rounded-md text-zinc-400 hover:bg-zinc-100 hover:text-zinc-700 active:cursor-grabbing"
                         >
                           <AdminIcon name="grip" size={14} />
-                        </button>
+                        </span>
                         <button
                           type="button"
                           onClick={() => setSelectedDocument(record)}

@@ -1116,18 +1116,18 @@ export async function upsertStorageRecord(input: {
 }
 
 export async function persistBinListOrder(records: StoredRecord[]) {
-  if (records.length === 0) return;
-  await Promise.all(
-    records.map((record, index) =>
-      upsertStorageRecord({
-        id: record.id,
-        binId: record.binId,
-        label: record.label,
-        source: record.source,
-        data: { ...record.data, listSortOrder: index },
-      })
-    )
-  );
+  const binId = records[0]?.binId;
+  if (!binId || records.length === 0) return;
+
+  const response = await fetch(`/api/storage/bins/${binId}/order`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ orderedIds: records.map((record) => record.id) }),
+  });
+  if (!response.ok) {
+    const body = (await response.json().catch(() => null)) as { error?: string } | null;
+    throw new Error(body?.error || "Failed to save list order");
+  }
   notifyStorageChanged();
 }
 

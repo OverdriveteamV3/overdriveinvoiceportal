@@ -654,6 +654,38 @@ export async function bulkUpsertRecords(
   return { upserted };
 }
 
+export async function updateBinListOrder(
+  scope: StorageScope,
+  binId: DataBinId,
+  orderedIds: string[]
+): Promise<void> {
+  if (!isDocumentListBin(binId)) {
+    throw new Error("List order is only supported for document bins.");
+  }
+
+  const ids = orderedIds.filter((id) => typeof id === "string" && id.trim());
+  if (ids.length === 0) return;
+
+  const orderById = new Map(ids.map((id, index) => [id, index]));
+  const db = await readDatabase();
+  const now = new Date().toISOString();
+  let changed = false;
+
+  for (const record of db.records) {
+    if (record.binId !== binId || !belongsToScope(record, scope)) continue;
+    const nextOrder = orderById.get(record.id);
+    if (nextOrder === undefined) continue;
+    if (record.data.listSortOrder === nextOrder) continue;
+    record.data = { ...record.data, listSortOrder: nextOrder };
+    record.updatedAt = now;
+    changed = true;
+  }
+
+  if (changed) {
+    await writeDatabase(db);
+  }
+}
+
 export async function getDatabaseStats(scope: StorageScope) {
   const db = await readDatabase();
   const summaries = await getBinSummaries(scope);
