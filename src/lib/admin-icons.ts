@@ -21,6 +21,8 @@ export type AdminIconName =
   | "chevron-left"
   | "chevron-right"
   | "cloud"
+  | "globe"
+  | "activity"
   | "mail"
   | "credit-card"
   | "eye"

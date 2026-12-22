@@ -1,3 +1,5 @@
+import type { DomainCheck } from "@/lib/quote/domain-check";
+
 export const QUOTE_SERVICES = [
   "Website Development",
   "App",
@@ -46,6 +48,7 @@ export type QuoteIntake = {
   registrar: string;
   helpBuyDomain: boolean;
   preferredDomains: string[];
+  domainChecks: DomainCheck[];
   preferredEmails: string[];
   needsBusinessEmail: boolean;
   mailboxes: Mailbox[];
@@ -129,6 +132,7 @@ export function emptyIntake(seed?: Partial<QuoteIntake>): QuoteIntake {
     registrar: "",
     helpBuyDomain: false,
     preferredDomains: ["", "", ""],
+    domainChecks: [],
     preferredEmails: ["", "", ""],
     needsBusinessEmail: false,
     mailboxes: [{ address: "", type: "mailbox" }],
@@ -226,6 +230,15 @@ export function mergeIntake(current: QuoteIntake, patch: Partial<QuoteIntake>): 
     materials: { ...current.materials, ...patch.materials },
     email: current.email || patch.email || "",
   };
+}
+
+/** Keeps the latest check per domain, newest first, capped so the intake JSON stays small. */
+export function mergeDomainChecks(current: DomainCheck[] | undefined, next: DomainCheck[]): DomainCheck[] {
+  const byDomain = new Map<string, DomainCheck>();
+  for (const check of [...next, ...(current ?? [])]) {
+    if (!byDomain.has(check.domain)) byDomain.set(check.domain, check);
+  }
+  return [...byDomain.values()].slice(0, 20);
 }
 
 export function pageCount(intake: QuoteIntake): number {

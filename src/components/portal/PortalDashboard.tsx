@@ -514,10 +514,6 @@ export default function PortalDashboard({
               avatarUrl={account.avatarUrl}
               className="od-portal-account"
             />
-
-            <Link href="/" className="od-portal-home">
-              {es ? "Volver al sitio" : "Back to website"}
-            </Link>
           </div>
 
           <div className="od-portal-nav-foot">

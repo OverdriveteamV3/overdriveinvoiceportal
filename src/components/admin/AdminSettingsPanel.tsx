@@ -680,6 +680,8 @@ export default function AdminSettingsPanel({
             router.push("/admin?view=integrations&from=settings"),
           onSelectCrm: (view) => router.push(`/admin?view=${view}&from=settings`),
           onSelectTeam: () => router.push("/admin?view=team&from=settings"),
+          onSelectSites: () => router.push("/admin?view=sites&from=settings"),
+          onSelectLiveProjects: () => router.push("/admin?view=liveProjects&from=settings"),
         }}
       />
 
@@ -696,6 +698,8 @@ export default function AdminSettingsPanel({
           }
           onSelectCrm={(view) => router.push(`/admin?view=${view}&from=settings`)}
           onSelectTeam={() => router.push("/admin?view=team&from=settings")}
+          onSelectSites={() => router.push("/admin?view=sites&from=settings")}
+          onSelectLiveProjects={() => router.push("/admin?view=liveProjects&from=settings")}
         />
 
         <main className="admin-shell-main">

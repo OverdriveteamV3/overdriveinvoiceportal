@@ -11,11 +11,13 @@ import {
   CONTACT_METHODS,
   QUOTE_SERVICES,
   logoOnly,
+  mergeDomainChecks,
   stepError,
   visibleSteps,
   type QuoteIntake,
   type QuoteMaterials,
 } from "@/lib/quote/intake";
+import type { DomainCheck } from "@/lib/quote/domain-check";
 
 const TIMELINES = [
   ["As soon as possible", "Lo antes posible"],
@@ -33,6 +35,41 @@ const HEARD_ABOUT = [
   ["Existing client", "Cliente actual"],
   ["Other", "Otro"],
 ] as const;
+
+type DomainLookup = { loading: boolean; error?: string; results: DomainCheck[]; suggestions: DomainCheck[] };
+
+function domainKey(value: string) {
+  return value.trim().toLowerCase().replace(/^[a-z]+:\/\//, "").replace(/^www\./, "").split(/[/?#\s]/)[0] ?? "";
+}
+
+function DomainChip({ check, es, onUse }: { check: DomainCheck; es: boolean; onUse?: (domain: string) => void }) {
+  const price = check.priceUsd !== null ? ` · $${check.priceUsd}/${es ? "año" : "yr"}` : "";
+  const tone =
+    check.status === "available"
+      ? "bg-emerald-50 text-emerald-800 ring-emerald-200"
+      : check.status === "unavailable"
+        ? "bg-rose-50 text-rose-700 ring-rose-200"
+        : "bg-zinc-100 text-zinc-600 ring-zinc-200";
+  const label =
+    check.status === "available"
+      ? es ? "Disponible" : "Available"
+      : check.status === "unavailable"
+        ? es ? "Ocupado" : "Taken"
+        : es ? "No confirmado" : "Couldn't confirm";
+  const text = `${check.domain} — ${label}${check.status === "available" ? price : ""}`;
+  return onUse && check.status === "available" ? (
+    <button
+      type="button"
+      className={`rounded-full px-2.5 py-1 text-xs font-medium ring-1 hover:brightness-95 ${tone}`}
+      onClick={() => onUse(check.domain)}
+      title={es ? "Usar este nombre" : "Use this name"}
+    >
+      {text}
+    </button>
+  ) : (
+    <span className={`rounded-full px-2.5 py-1 text-xs font-medium ring-1 ${tone}`}>{text}</span>
+  );
+}
 
 const EMPTY_MATERIALS: QuoteMaterials = {
   ownLogo: false,
@@ -87,12 +124,49 @@ export default function QuoteWizard({
   const [saving, setSaving] = useState(false);
   const [logoUpload, setLogoUpload] = useState("");
   const [policyOpen, setPolicyOpen] = useState(false);
+  const [domainLookups, setDomainLookups] = useState<Record<number, DomainLookup>>({});
   const shown = visibleSteps(intake.service);
   const step = shown[Math.min(cursor, shown.length - 1)] ?? 0;
   const progress = Math.round(((cursor + 1) / shown.length) * 100);
 
   function patch(next: Partial<QuoteIntake>) {
     setIntake((current) => ({ ...current, ...next, email }));
+  }
+
+  function setPreferredDomain(index: number, value: string) {
+    setIntake((current) => {
+      const preferredDomains = [...current.preferredDomains];
+      preferredDomains[index] = value;
+      return { ...current, preferredDomains, email };
+    });
+  }
+
+  async function checkPreferredDomain(index: number) {
+    const name = intake.preferredDomains[index]?.trim() ?? "";
+    if (!name) return;
+    setDomainLookups((current) => ({ ...current, [index]: { loading: true, results: [], suggestions: [] } }));
+    try {
+      const response = await fetch(`/api/quote/domain-check?name=${encodeURIComponent(name)}`);
+      const body = (await response.json()) as { error?: string; results?: DomainCheck[]; suggestions?: DomainCheck[] };
+      if (!response.ok) {
+        setDomainLookups((current) => ({
+          ...current,
+          [index]: { loading: false, error: body.error ?? (es ? "No se pudo revisar." : "Could not check that name."), results: [], suggestions: [] },
+        }));
+        return;
+      }
+      const results = body.results ?? [];
+      setDomainLookups((current) => ({
+        ...current,
+        [index]: { loading: false, results, suggestions: body.suggestions ?? [] },
+      }));
+      setIntake((current) => ({ ...current, domainChecks: mergeDomainChecks(current.domainChecks, results), email }));
+    } catch {
+      setDomainLookups((current) => ({
+        ...current,
+        [index]: { loading: false, error: es ? "No se pudo revisar." : "Could not check that name.", results: [], suggestions: [] },
+      }));
+    }
   }
 
   function setMaterials(next: QuoteMaterials) {
@@ -345,37 +419,86 @@ export default function QuoteWizard({
               </label>
             ) : null}
             <div className="quote-fields">
-              {intake.preferredDomains.map((name, index) => (
-                <Fragment key={index}>
-                  <label>
-                    {es ? `Preferido .com ${index + 1}` : `Preferred .com ${index + 1}`}
-                    <input
-                      value={name}
-                      onChange={(event) => {
-                        const preferredDomains = [...intake.preferredDomains];
-                        preferredDomains[index] = event.target.value;
-                        patch({ preferredDomains });
-                      }}
-                    />
-                  </label>
-                  <label>
-                    {es ? `Correo preferido ${index + 1}` : `Preferred email ${index + 1}`}
-                    <input
-                      type="email"
-                      inputMode="email"
-                      autoComplete="off"
-                      placeholder="hello@yourbusiness.com"
-                      value={(intake.preferredEmails ?? [])[index] ?? ""}
-                      onChange={(event) => {
-                        const currentEmails = intake.preferredEmails ?? [];
-                        const preferredEmails = intake.preferredDomains.map((_, item) => currentEmails[item] ?? "");
-                        preferredEmails[index] = event.target.value;
-                        patch({ preferredEmails });
-                      }}
-                    />
-                  </label>
-                </Fragment>
-              ))}
+              {intake.preferredDomains.map((name, index) => {
+                const lookup = domainLookups[index];
+                const saved = !lookup ? (intake.domainChecks ?? []).find((check) => check.domain === domainKey(name)) : undefined;
+                const inputId = `preferred-domain-${index}`;
+                return (
+                  <Fragment key={index}>
+                    <div>
+                      <label htmlFor={inputId}>{es ? `Nombre preferido ${index + 1}` : `Preferred name ${index + 1}`}</label>
+                      <div className="flex gap-2">
+                        <input
+                          id={inputId}
+                          className="min-w-0 flex-1"
+                          value={name}
+                          placeholder={es ? "tunegocio.com" : "yourbusiness.com"}
+                          autoCapitalize="none"
+                          spellCheck={false}
+                          onChange={(event) => {
+                            setPreferredDomain(index, event.target.value);
+                            setDomainLookups((current) => {
+                              const next = { ...current };
+                              delete next[index];
+                              return next;
+                            });
+                          }}
+                          onKeyDown={(event) => {
+                            if (event.key === "Enter") {
+                              event.preventDefault();
+                              void checkPreferredDomain(index);
+                            }
+                          }}
+                        />
+                        <button
+                          type="button"
+                          className="shrink-0 rounded-md border border-zinc-300 bg-white px-3 text-sm font-medium text-zinc-800 hover:bg-zinc-50 disabled:opacity-50"
+                          disabled={!name.trim() || lookup?.loading}
+                          onClick={() => void checkPreferredDomain(index)}
+                        >
+                          {lookup?.loading ? (es ? "Revisando…" : "Checking…") : es ? "Revisar" : "Check"}
+                        </button>
+                      </div>
+                      <div className="mt-1.5 flex flex-wrap gap-1.5" aria-live="polite">
+                        {lookup?.error ? <span className="text-xs text-rose-700">{lookup.error}</span> : null}
+                        {(lookup?.results ?? []).map((check) => (
+                          <DomainChip
+                            key={check.domain}
+                            check={check}
+                            es={es}
+                            onUse={lookup && lookup.results.length > 1 ? (domain) => setPreferredDomain(index, domain) : undefined}
+                          />
+                        ))}
+                        {saved ? <DomainChip check={saved} es={es} /> : null}
+                      </div>
+                      {lookup?.suggestions.length ? (
+                        <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                          <span className="text-xs text-zinc-500">{es ? "Prueba:" : "Try:"}</span>
+                          {lookup.suggestions.map((check) => (
+                            <DomainChip key={check.domain} check={check} es={es} onUse={(domain) => setPreferredDomain(index, domain)} />
+                          ))}
+                        </div>
+                      ) : null}
+                    </div>
+                    <label>
+                      {es ? `Correo preferido ${index + 1}` : `Preferred email ${index + 1}`}
+                      <input
+                        type="email"
+                        inputMode="email"
+                        autoComplete="off"
+                        placeholder="hello@yourbusiness.com"
+                        value={(intake.preferredEmails ?? [])[index] ?? ""}
+                        onChange={(event) => {
+                          const currentEmails = intake.preferredEmails ?? [];
+                          const preferredEmails = intake.preferredDomains.map((_, item) => currentEmails[item] ?? "");
+                          preferredEmails[index] = event.target.value;
+                          patch({ preferredEmails });
+                        }}
+                      />
+                    </label>
+                  </Fragment>
+                );
+              })}
             </div>
           </QuoteSection>
         ) : null}

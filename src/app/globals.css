@@ -625,6 +625,18 @@ select.field-table {
   color: #0780f7;
 }
 
+.admin-header-user {
+  @apply inline-flex min-w-0 cursor-pointer items-center gap-1.5 rounded-full border-0 bg-transparent p-0.5 pr-1.5 transition hover:bg-zinc-100;
+}
+
+.admin-header-user-avatar {
+  @apply inline-flex h-8 w-8 shrink-0 items-center justify-center overflow-hidden rounded-full bg-zinc-100 text-zinc-500;
+}
+
+.admin-header-user-name {
+  @apply max-w-[8rem] truncate text-[13px] font-medium text-zinc-700;
+}
+
 .admin-header-menu-button {
   @apply inline-flex items-center gap-1.5 rounded-md border border-zinc-200 bg-white px-2.5 py-1.5 text-xs font-medium text-zinc-700 shadow-sm transition hover:border-zinc-300 hover:bg-zinc-50;
 }
