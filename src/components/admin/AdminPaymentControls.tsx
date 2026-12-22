@@ -3,6 +3,7 @@
 import { useState } from "react";
 import { formatMoney, formatMoneyInput, parseCurrencyInput } from "@/lib/drafts";
 import { submitDocumentPayment } from "@/lib/document-payment-api";
+import { notifyStorageChanged } from "@/lib/storage/dbClient";
 
 function PaymentCurrencyInput({
   value,
@@ -83,6 +84,7 @@ export default function AdminPaymentControls({
       setMessage(
         `Payment of ${formatMoney(paymentAmount)} recorded. Balance due: ${formatMoney(result.balanceDue)}.`
       );
+      notifyStorageChanged();
       await onApplied?.();
     } catch (caught) {
       setError(
@@ -112,6 +114,7 @@ export default function AdminPaymentControls({
       await submitDocumentPayment(recordId, { markPaid: true });
       setPaymentAmount(0);
       setMessage("Invoice marked as paid in full.");
+      notifyStorageChanged();
       await onApplied?.();
     } catch (caught) {
       setError(

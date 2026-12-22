@@ -40,6 +40,8 @@ export type SystemLine = {
 export type DraftState = {
   docType: DocType;
   taxRate: number;
+  /** Client discount applied to subtotal before tax (0–100). */
+  discountPercent?: number;
   client: ClientInfo;
   services: ServiceItem[];
   stack?: ServiceItem[];
@@ -61,6 +63,11 @@ export type SavedDraft = {
 
 const DRAFTS_KEY = "overdrive-invoice-drafts";
 const LEGACY_DRAFT_KEY = "overdrive-invoice-draft";
+
+export function normalizeDiscountPercent(value: number | undefined): number {
+  if (value === undefined || value === null || !Number.isFinite(value)) return 0;
+  return Math.min(100, Math.max(0, Math.round(value * 100) / 100));
+}
 
 export function normalizeTaxRate(taxRate: number): TaxRatePercent {
   if (!taxRate) return 0;
@@ -138,7 +145,8 @@ export function laborSummary(lines: SystemLine[]) {
   return { laborTitle: title, laborHours: hours, laborRate: rate, laborTotal };
 }
 
-function linesAreBlank(items: ServiceItem[]): boolean {
+/** True when line items are the default single empty row. */
+export function linesAreBlank(items: ServiceItem[]): boolean {
   return (
     items.length <= 1 &&
     items.every(
@@ -148,6 +156,30 @@ function linesAreBlank(items: ServiceItem[]): boolean {
         item.quantity === 1 &&
         item.unitPrice === 0
     )
+  );
+}
+
+export function draftHasDocumentBody(state: DraftState): boolean {
+  if (!linesAreBlank(state.services)) return true;
+  const stack = state.stack ?? [];
+  if (
+    stack.some(
+      (item) =>
+        item.service.trim() ||
+        item.description.trim() ||
+        item.unitPrice > 0 ||
+        item.recurring
+    )
+  ) {
+    return true;
+  }
+  const systems = state.systems ?? [];
+  return systems.some(
+    (line) =>
+      line.title.trim() ||
+      line.description.trim() ||
+      line.hours > 0 ||
+      line.rate > 0
   );
 }
 
@@ -179,6 +211,7 @@ export function createDefaultState(docType: DocType = "Quote"): DraftState {
     laborRate: 0,
     deposit: 0,
     amountPaid: 0,
+    discountPercent: 0,
     notes: "",
   };
 }
@@ -279,9 +312,12 @@ export function calculateDraftTotals(state: DraftState) {
   );
   const laborTotal = laborSummary(systemLines(state)).laborTotal;
   const subtotal = serviceSubtotal + stackSubtotal + laborTotal;
+  const discountPercent = normalizeDiscountPercent(state.discountPercent);
+  const discountAmount = subtotal * (discountPercent / 100);
+  const discountedSubtotal = Math.max(0, subtotal - discountAmount);
   const taxPercent = normalizeTaxRate(state.taxRate);
-  const taxAmount = subtotal * (taxPercent / 100);
-  const grandTotal = subtotal + taxAmount;
+  const taxAmount = discountedSubtotal * (taxPercent / 100);
+  const grandTotal = discountedSubtotal + taxAmount;
   const deposit = state.deposit ?? 0;
   const amountPaid = state.amountPaid ?? 0;
   const balanceDue = Math.max(0, grandTotal - deposit - amountPaid);
@@ -292,6 +328,9 @@ export function calculateDraftTotals(state: DraftState) {
     recurringTotal,
     laborTotal,
     subtotal,
+    discountPercent,
+    discountAmount,
+    discountedSubtotal,
     taxAmount,
     grandTotal,
     deposit,

@@ -71,6 +71,25 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
       });
       return NextResponse.json({ kind: "sheets", name: signed.name, sheets });
     }
+    if (signed.mime === "image/heic" || signed.mime === "image/heif") {
+      try {
+        const bytes = Buffer.from(await (await fetch(signed.url)).arrayBuffer());
+        const sharp = (await import("sharp")).default;
+        const webp = await sharp(bytes, { limitInputPixels: 40_000_000 })
+          .rotate()
+          .resize(1600, 1600, { fit: "inside", withoutEnlargement: true })
+          .webp({ quality: 80 })
+          .toBuffer();
+        return NextResponse.json({
+          kind: "image",
+          url: `data:image/webp;base64,${webp.toString("base64")}`,
+          mime: "image/webp",
+          name: signed.name,
+        });
+      } catch {
+        return NextResponse.json({ kind: "icon", mime: signed.mime, name: signed.name });
+      }
+    }
     if (signed.mime.startsWith("image/") || signed.mime === "application/pdf") {
       return NextResponse.json({ kind: signed.mime === "application/pdf" ? "pdf" : "image", url: signed.url, mime: signed.mime, name: signed.name });
     }

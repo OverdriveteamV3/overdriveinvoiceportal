@@ -16,7 +16,7 @@ export function isCrmView(view: AdminView): view is CrmView {
 
 export const CRM_NAV: Array<{ id: CrmView; label: string; description: string }> = [
   { id: "pipeline", label: "Pipeline", description: "Leads and open opportunities" },
-  { id: "projects", label: "Projects", description: "Delivery, onboarding, and revisions" },
+  { id: "projects", label: "Projects", description: "Active production jobs and delivery checklists" },
   { id: "wallet", label: "Wallet", description: "Invoices and collected money" },
   { id: "tasks", label: "Tasks", description: "A list of your own tasks" },
   { id: "messages", label: "Messages & Alerts", description: "Support chat and online status" },

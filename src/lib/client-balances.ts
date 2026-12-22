@@ -158,6 +158,7 @@ export function resolveStateFromDocumentRecord(
     return {
       docType,
       taxRate: Number(docData.taxRate ?? 8),
+      discountPercent: Number(docData.discountPercent ?? 0),
       client: clientInfoFromDocumentData(docData),
       services: [
         { id: 1, service: "", description: "", quantity: 1, unitPrice: 0 },

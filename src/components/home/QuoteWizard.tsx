@@ -1,11 +1,12 @@
 "use client";
 
 import Link from "next/link";
-import { useId, useMemo, useState, type ReactNode } from "react";
+import { Fragment, useId, useMemo, useState, type ReactNode } from "react";
 import LanguageToggle from "@/components/home/LanguageToggle";
 import { signOutAccount } from "@/app/sign-in/actions";
 import { displayBudget, formatBudget, formatPhoneNumber } from "@/lib/client-form";
 import { ONBOARDING_SECTIONS } from "@/lib/onboarding/policy";
+import { putSigned, storageFetch } from "@/components/storage/storage-client";
 import {
   CONTACT_METHODS,
   QUOTE_SERVICES,
@@ -14,6 +15,7 @@ import {
   stepError,
   visibleSteps,
   type QuoteIntake,
+  type QuoteMaterials,
 } from "@/lib/quote/intake";
 import type { DomainCheck } from "@/lib/quote/domain-check";
 
@@ -69,6 +71,18 @@ function DomainChip({ check, es, onUse }: { check: DomainCheck; es: boolean; onU
   );
 }
 
+const EMPTY_MATERIALS: QuoteMaterials = {
+  ownLogo: false,
+  logoName: "",
+  fileNames: [],
+  fileIds: [],
+  needLogo: false,
+  needArtwork: false,
+  ownContent: false,
+  other: false,
+  otherNote: "",
+};
+
 function QuoteSection({ title, children }: { title: string; children: ReactNode }) {
   const titleId = useId();
   return (
@@ -92,7 +106,14 @@ export default function QuoteWizard({
 }) {
   const es = locale === "es";
   const steps = useMemo(() => visibleSteps(initial.service), [initial.service]);
-  const [intake, setIntake] = useState<QuoteIntake>({ ...initial, email });
+  const [intake, setIntake] = useState<QuoteIntake>(() => ({
+    ...initial,
+    email,
+    references: initial.references.some((item) => item.url.trim() || item.note.trim())
+      ? initial.references
+      : [{ url: "", note: "" }],
+    materials: { ...EMPTY_MATERIALS, ...initial.materials },
+  }));
   const [cursor, setCursor] = useState(() => {
     const exact = steps.indexOf(initialStep);
     if (exact >= 0) return exact;
@@ -100,8 +121,8 @@ export default function QuoteWizard({
     return next >= 0 ? next : 0;
   });
   const [error, setError] = useState("");
-  const [notice, setNotice] = useState("");
   const [saving, setSaving] = useState(false);
+  const [logoUpload, setLogoUpload] = useState("");
   const [policyOpen, setPolicyOpen] = useState(false);
   const [domainLookups, setDomainLookups] = useState<Record<number, DomainLookup>>({});
   const shown = visibleSteps(intake.service);
@@ -148,6 +169,58 @@ export default function QuoteWizard({
     }
   }
 
+  function setMaterials(next: QuoteMaterials) {
+    patch({ materials: next, logoArt: next.needLogo || next.needArtwork });
+  }
+
+  async function uploadLogo(files: File[]) {
+    const materials = { ...EMPTY_MATERIALS, ...intake.materials, ownLogo: true };
+    const names = [...(materials.fileNames ?? [])];
+    const ids = [...(materials.fileIds ?? [])];
+    for (const file of files) {
+      setLogoUpload(es ? `Subiendo ${file.name}…` : `Uploading ${file.name}…`);
+      try {
+        const session = await storageFetch<
+          { alreadyDone: true; fileId?: string } | { alreadyDone: false; sessionId: string; signedUrl: string }
+        >(
+          "/api/storage/upload/init",
+          {
+            method: "POST",
+            body: JSON.stringify({
+              filename: file.name,
+              size: file.size,
+              mime: file.type || "application/octet-stream",
+              visibility: "customer_visible",
+              idempotencyKey: crypto.randomUUID(),
+            }),
+          },
+          "portal"
+        );
+        let fileId = "fileId" in session ? session.fileId ?? "" : "";
+        if (!session.alreadyDone) {
+          await putSigned(session.signedUrl, file, () => undefined);
+          const saved = await storageFetch<{ fileId: string }>("/api/storage/upload/finalize", {
+            method: "POST",
+            body: JSON.stringify({ sessionId: session.sessionId }),
+          }, "portal");
+          fileId = saved.fileId;
+        }
+        names.push(file.name);
+        if (fileId) ids.push(fileId);
+        setMaterials({
+          ...materials,
+          logoName: names[0] ?? materials.logoName,
+          fileNames: [...names],
+          fileIds: [...ids],
+        });
+        setLogoUpload(es ? "Archivos subidos." : "Files uploaded.");
+      } catch (error) {
+        setLogoUpload(error instanceof Error ? error.message : es ? "No se pudieron subir los archivos." : "Could not upload the files.");
+        return;
+      }
+    }
+  }
+
   async function persist(nextStep: number) {
     setSaving(true);
     setError("");
@@ -162,7 +235,6 @@ export default function QuoteWizard({
       setError(body.error || (es ? "No se pudo guardar." : "Could not save the draft."));
       return false;
     }
-    setNotice(es ? "Borrador guardado." : "Draft saved.");
     return true;
   }
 
@@ -346,68 +418,88 @@ export default function QuoteWizard({
                 <input value={intake.domain} onChange={(event) => patch({ domain: event.target.value })} />
               </label>
             ) : null}
-            {intake.preferredDomains.map((name, index) => {
-              const lookup = domainLookups[index];
-              const saved = !lookup ? (intake.domainChecks ?? []).find((check) => check.domain === domainKey(name)) : undefined;
-              const inputId = `preferred-domain-${index}`;
-              return (
-                <div key={index}>
-                  <label htmlFor={inputId}>{es ? `Nombre preferido ${index + 1}` : `Preferred name ${index + 1}`}</label>
-                  <div className="flex gap-2">
-                    <input
-                      id={inputId}
-                      className="min-w-0 flex-1"
-                      value={name}
-                      placeholder={es ? "tunegocio.com" : "yourbusiness.com"}
-                      autoCapitalize="none"
-                      spellCheck={false}
-                      onChange={(event) => {
-                        setPreferredDomain(index, event.target.value);
-                        setDomainLookups((current) => {
-                          const next = { ...current };
-                          delete next[index];
-                          return next;
-                        });
-                      }}
-                      onKeyDown={(event) => {
-                        if (event.key === "Enter") {
-                          event.preventDefault();
-                          void checkPreferredDomain(index);
-                        }
-                      }}
-                    />
-                    <button
-                      type="button"
-                      className="shrink-0 rounded-md border border-zinc-300 bg-white px-3 text-sm font-medium text-zinc-800 hover:bg-zinc-50 disabled:opacity-50"
-                      disabled={!name.trim() || lookup?.loading}
-                      onClick={() => void checkPreferredDomain(index)}
-                    >
-                      {lookup?.loading ? (es ? "Revisando…" : "Checking…") : es ? "Revisar" : "Check"}
-                    </button>
-                  </div>
-                  <div className="mt-1.5 flex flex-wrap gap-1.5" aria-live="polite">
-                    {lookup?.error ? <span className="text-xs text-rose-700">{lookup.error}</span> : null}
-                    {(lookup?.results ?? []).map((check) => (
-                      <DomainChip
-                        key={check.domain}
-                        check={check}
-                        es={es}
-                        onUse={lookup && lookup.results.length > 1 ? (domain) => setPreferredDomain(index, domain) : undefined}
-                      />
-                    ))}
-                    {saved ? <DomainChip check={saved} es={es} /> : null}
-                  </div>
-                  {lookup?.suggestions.length ? (
-                    <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
-                      <span className="text-xs text-zinc-500">{es ? "Prueba:" : "Try:"}</span>
-                      {lookup.suggestions.map((check) => (
-                        <DomainChip key={check.domain} check={check} es={es} onUse={(domain) => setPreferredDomain(index, domain)} />
-                      ))}
+            <div className="quote-fields">
+              {intake.preferredDomains.map((name, index) => {
+                const lookup = domainLookups[index];
+                const saved = !lookup ? (intake.domainChecks ?? []).find((check) => check.domain === domainKey(name)) : undefined;
+                const inputId = `preferred-domain-${index}`;
+                return (
+                  <Fragment key={index}>
+                    <div>
+                      <label htmlFor={inputId}>{es ? `Nombre preferido ${index + 1}` : `Preferred name ${index + 1}`}</label>
+                      <div className="flex gap-2">
+                        <input
+                          id={inputId}
+                          className="min-w-0 flex-1"
+                          value={name}
+                          placeholder={es ? "tunegocio.com" : "yourbusiness.com"}
+                          autoCapitalize="none"
+                          spellCheck={false}
+                          onChange={(event) => {
+                            setPreferredDomain(index, event.target.value);
+                            setDomainLookups((current) => {
+                              const next = { ...current };
+                              delete next[index];
+                              return next;
+                            });
+                          }}
+                          onKeyDown={(event) => {
+                            if (event.key === "Enter") {
+                              event.preventDefault();
+                              void checkPreferredDomain(index);
+                            }
+                          }}
+                        />
+                        <button
+                          type="button"
+                          className="shrink-0 rounded-md border border-zinc-300 bg-white px-3 text-sm font-medium text-zinc-800 hover:bg-zinc-50 disabled:opacity-50"
+                          disabled={!name.trim() || lookup?.loading}
+                          onClick={() => void checkPreferredDomain(index)}
+                        >
+                          {lookup?.loading ? (es ? "Revisando…" : "Checking…") : es ? "Revisar" : "Check"}
+                        </button>
+                      </div>
+                      <div className="mt-1.5 flex flex-wrap gap-1.5" aria-live="polite">
+                        {lookup?.error ? <span className="text-xs text-rose-700">{lookup.error}</span> : null}
+                        {(lookup?.results ?? []).map((check) => (
+                          <DomainChip
+                            key={check.domain}
+                            check={check}
+                            es={es}
+                            onUse={lookup && lookup.results.length > 1 ? (domain) => setPreferredDomain(index, domain) : undefined}
+                          />
+                        ))}
+                        {saved ? <DomainChip check={saved} es={es} /> : null}
+                      </div>
+                      {lookup?.suggestions.length ? (
+                        <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                          <span className="text-xs text-zinc-500">{es ? "Prueba:" : "Try:"}</span>
+                          {lookup.suggestions.map((check) => (
+                            <DomainChip key={check.domain} check={check} es={es} onUse={(domain) => setPreferredDomain(index, domain)} />
+                          ))}
+                        </div>
+                      ) : null}
                     </div>
-                  ) : null}
-                </div>
-              );
-            })}
+                    <label>
+                      {es ? `Correo preferido ${index + 1}` : `Preferred email ${index + 1}`}
+                      <input
+                        type="email"
+                        inputMode="email"
+                        autoComplete="off"
+                        placeholder="hello@yourbusiness.com"
+                        value={(intake.preferredEmails ?? [])[index] ?? ""}
+                        onChange={(event) => {
+                          const currentEmails = intake.preferredEmails ?? [];
+                          const preferredEmails = intake.preferredDomains.map((_, item) => currentEmails[item] ?? "");
+                          preferredEmails[index] = event.target.value;
+                          patch({ preferredEmails });
+                        }}
+                      />
+                    </label>
+                  </Fragment>
+                );
+              })}
+            </div>
           </QuoteSection>
         ) : null}
 
@@ -445,6 +537,33 @@ export default function QuoteWizard({
                 onChange={(event) => patch({ customFunction: event.target.value })}
               />
             </label>
+            <div className="quote-reference-card">
+              <strong>{es ? "Referencias web" : "Website references"}</strong>
+              <p>{es ? "Sitios que quieres usar como referencia." : "Examples of websites you like."}</p>
+              {intake.references.map((item, index) => (
+                <label key={index}>
+                  {es ? `Referencia ${index + 1}` : `Reference ${index + 1}`}
+                  <input
+                    type="url"
+                    inputMode="url"
+                    placeholder="https://"
+                    value={item.url}
+                    onChange={(event) => {
+                      const references = [...intake.references];
+                      references[index] = { ...item, url: event.target.value };
+                      patch({ references });
+                    }}
+                  />
+                </label>
+              ))}
+              <button
+                type="button"
+                className="quote-add"
+                onClick={() => patch({ references: [...intake.references, { url: "", note: "" }] })}
+              >
+                {es ? "Agregar referencia" : "Add reference"}
+              </button>
+            </div>
           </QuoteSection>
         ) : null}
 
@@ -472,6 +591,80 @@ export default function QuoteWizard({
                 onChange={(event) => patch({ business: { ...intake.business, about: event.target.value } })}
               />
             </label>
+          </QuoteSection>
+        ) : null}
+
+        {step === 5 ? (
+          <QuoteSection title={es ? "Logo y contenido" : "Logo and content"}>
+            <div className="quote-choice-tabs">
+              {(
+                [
+                  ["ownLogo", es ? "Tengo mi propio logo (Subir)" : "I have my own Logo (Upload)"],
+                  ["needLogo", es ? "Necesito un logo" : "I need a logo"],
+                  ["needArtwork", es ? "Necesito arte" : "I need artwork"],
+                  ["ownContent", es ? "Tengo mi propio contenido" : "I have my own content"],
+                  ["other", es ? "Otro" : "Other"],
+                ] as const
+              ).map(([key, label]) => (
+                <label key={key} className="quote-choice">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(intake.materials?.[key])}
+                    onChange={(event) => {
+                      const current = { ...EMPTY_MATERIALS, ...intake.materials };
+                      setMaterials({ ...current, [key]: event.target.checked });
+                    }}
+                  />
+                  {label}
+                </label>
+              ))}
+            </div>
+            {intake.materials?.ownLogo ? (
+              <div className="quote-upload">
+                <label
+                  className="quote-drop"
+                  onDragOver={(event) => event.preventDefault()}
+                  onDrop={(event) => {
+                    event.preventDefault();
+                    const files = Array.from(event.dataTransfer.files);
+                    if (files.length) void uploadLogo(files);
+                  }}
+                >
+                  <input
+                    type="file"
+                    multiple
+                    accept="image/*,.svg,.pdf"
+                    onChange={(event) => {
+                      const files = Array.from(event.target.files ?? []);
+                      event.target.value = "";
+                      if (files.length) void uploadLogo(files);
+                    }}
+                  />
+                  <strong>{es ? "Subir logo y archivos" : "Upload Logo + Files"}</strong>
+                  <span>{es ? "Logos, imágenes o PDF. Puedes elegir varios." : "Logos, images, or PDFs. You can choose more than one."}</span>
+                </label>
+                {(intake.materials.fileNames ?? []).length > 0 ? (
+                  <ul className="quote-file-list">
+                    {(intake.materials.fileNames ?? []).map((name, index) => (
+                      <li key={`${name}-${index}`}>{name}</li>
+                    ))}
+                  </ul>
+                ) : null}
+                {logoUpload ? <p className="quote-file-name">{logoUpload}</p> : null}
+              </div>
+            ) : null}
+            {intake.materials?.other ? (
+              <label>
+                {es ? "Otro" : "Other"}
+                <input
+                  value={intake.materials.otherNote}
+                  onChange={(event) => {
+                    const current = { ...EMPTY_MATERIALS, ...intake.materials };
+                    setMaterials({ ...current, other: true, otherNote: event.target.value });
+                  }}
+                />
+              </label>
+            ) : null}
           </QuoteSection>
         ) : null}
 
@@ -532,7 +725,6 @@ export default function QuoteWizard({
         ) : null}
 
         {error ? <p className="quote-error" role="alert">{error}</p> : null}
-        {notice ? <p>{notice}</p> : null}
         <div className="quote-actions">
           <button type="button" disabled={cursor === 0 || saving} onClick={() => setCursor((value) => Math.max(0, value - 1))}>
             {es ? "Atrás" : "Back"}
@@ -635,6 +827,62 @@ export default function QuoteWizard({
           font-weight: 600;
         }
         .quote-page .quote-check input { width: 16px; height: 16px; min-height: 16px; padding: 0; flex: 0 0 16px; }
+        .quote-choice-tabs { display: flex; flex-wrap: wrap; gap: 8px; }
+        .quote-page label.quote-choice {
+          display: flex;
+          flex-direction: row;
+          align-items: center;
+          gap: 8px;
+          width: auto;
+          margin: 0;
+          padding: 10px 14px;
+          border: 1px solid #d5dee6;
+          border-radius: 999px;
+          background: #fff;
+          cursor: pointer;
+          white-space: nowrap;
+        }
+        .quote-choice:has(input:checked) { border-color: #0780f7; background: #f3f8ff; }
+        .quote-page label.quote-choice input { width: 16px; height: 16px; min-height: 16px; padding: 0; flex: 0 0 16px; }
+        .quote-upload { display: grid; gap: 10px; }
+        .quote-page label.quote-drop {
+          position: relative;
+          display: grid;
+          gap: 4px;
+          justify-items: center;
+          margin: 0;
+          padding: 22px 16px;
+          border: 1px dashed #9eb0be;
+          border-radius: 12px;
+          background: #f7fafc;
+          text-align: center;
+          cursor: pointer;
+        }
+        .quote-page label.quote-drop:hover { border-color: #0780f7; background: #f3f8ff; }
+        .quote-page label.quote-drop input {
+          position: absolute;
+          width: 1px;
+          height: 1px;
+          min-height: 0;
+          padding: 0;
+          margin: -1px;
+          overflow: hidden;
+          clip: rect(0, 0, 0, 0);
+          border: 0;
+        }
+        .quote-page label.quote-drop strong { font-size: 14px; font-weight: 700; }
+        .quote-page label.quote-drop span { color: #66727e; font-size: 13px; font-weight: 500; }
+        .quote-file-list { display: grid; gap: 6px; margin: 0; padding: 0; list-style: none; }
+        .quote-file-list li {
+          padding: 8px 12px;
+          border: 1px solid #e7ebef;
+          border-radius: 8px;
+          background: #fff;
+          color: #151f24;
+          font-size: 13px;
+          font-weight: 600;
+        }
+        .quote-file-name { margin: 0; color: #3d4b55; font-size: 13px; font-weight: 500; }
         .quote-feature-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
         .quote-page .quote-feature {
           display: grid;
@@ -658,6 +906,29 @@ export default function QuoteWizard({
           margin: 0;
           padding: 0;
           accent-color: #0780f7;
+        }
+        .quote-reference-card {
+          display: grid;
+          gap: 12px;
+          padding: 16px;
+          border: 1px solid #d5dee6;
+          border-radius: 12px;
+          background: #fff;
+        }
+        .quote-reference-card strong { font-size: 14px; font-weight: 700; line-height: 1.2; }
+        .quote-reference-card p { margin: 0; color: #66727e; font-size: 13px; font-weight: 500; line-height: 1.35; }
+        .quote-page .quote-add {
+          justify-self: start;
+          min-height: 36px;
+          padding: 0 12px;
+          border: 1px solid #c5d0d8;
+          border-radius: 8px;
+          background: #fff;
+          color: #151f24;
+          font: inherit;
+          font-size: 13px;
+          font-weight: 700;
+          cursor: pointer;
         }
         .quote-feature strong { font-size: 14px; font-weight: 700; line-height: 1.2; }
         .quote-feature span { color: #66727e; font-size: 13px; font-weight: 500; line-height: 1.35; }

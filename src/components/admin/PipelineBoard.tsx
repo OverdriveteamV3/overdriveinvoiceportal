@@ -4,9 +4,14 @@ import { useEffect, useRef, useState, type DragEvent } from "react";
 import { createPortal } from "react-dom";
 import { useRouter } from "next/navigation";
 import AdminIcon from "@/components/admin/AdminIcons";
-import StorageAttachmentPanel from "@/components/storage/StorageAttachmentPanel";
-import { putSigned, storageFetch } from "@/components/storage/storage-client";
+import StoragePreviewModal from "@/components/storage/StoragePreviewModal";
+import { putSigned, storageFetch, type StorageFile } from "@/components/storage/storage-client";
+import { formatBytes } from "@/lib/storage-cloud/format";
+import InvoiceDocumentPreview from "@/components/InvoiceDocumentPreview";
+import { downloadPdf } from "@/lib/pdf-export";
 import AdminPaymentControls from "@/components/admin/AdminPaymentControls";
+import ProductionHandoffModal from "@/components/admin/ProductionHandoffModal";
+import { ensureJobPaymentTarget, projectPayTarget } from "@/lib/crm/pipeline-job-payment";
 import { formatCents } from "@/lib/crm/money";
 import {
   PIPELINE_COLUMNS,
@@ -16,12 +21,27 @@ import {
 } from "@/lib/crm/pipeline-map";
 import { PIPELINE_TASKS } from "@/lib/crm/pipeline-tasks";
 import type { SalesStage } from "@/lib/crm/stages";
+import { externalReferenceHref, formatPhoneNumber } from "@/lib/client-form";
+import { quoteFormDetails } from "@/lib/quote/intake";
+import QuoteDetailValue from "@/components/admin/QuoteDetailValue";
 import { submitDocumentPayment } from "@/lib/document-payment-api";
-import { calculateDraftTotals, createDefaultState, formatMoney, saveDraftToLibrary, type DraftState } from "@/lib/drafts";
+import {
+  calculateDraftTotals,
+  createDefaultState,
+  draftHasDocumentBody,
+  formatMoney,
+  getDraft,
+  saveDraftToLibrary,
+  type DraftState,
+} from "@/lib/drafts";
 import {
   fetchRecordById,
+  fetchJobLinkedDocument,
+  finalizeCompletedQuote,
+  mergeDraftStates,
   notifyStorageChanged,
   openSubmissionInEditor,
+  primeOpenedSubmission,
   resolveDraftStateForOpen,
   storeAdminReturnPath,
   upsertStorageRecord,
@@ -39,6 +59,14 @@ const SOURCE_LABELS: Record<string, string> = {
 
 const SOURCE_OPTIONS = Object.entries(SOURCE_LABELS).filter(([value]) => value !== "website");
 
+const SOCIAL_PLATFORMS = [
+  { id: "instagram", label: "Instagram" },
+  { id: "tiktok", label: "TikTok" },
+  { id: "x", label: "X" },
+  { id: "youtube", label: "YouTube" },
+  { id: "facebook", label: "Facebook" },
+] as const;
+
 const JOB_FIELDS = [
   ["name", "Name"],
   ["company", "Company"],
@@ -49,7 +77,9 @@ const JOB_FIELDS = [
   ["contact", "Prefers"],
   ["email", "Email"],
   ["phone", "Phone"],
-  ["website", "Website"],
+  ["address", "Address"],
+  ["website", "Website / Google"],
+  ["social", "Social"],
 ] as const;
 
 export type PipelineLead = {
@@ -95,8 +125,51 @@ type JobDraft = {
   contact: string;
   email: string;
   phone: string;
+  address: string;
   website: string;
+  social: string;
 };
+
+type PipelineAssignee = { id: string; name: string; role: string };
+
+const MASTER_PIPELINE_ASSIGNEE: PipelineAssignee = {
+  id: "master",
+  name: "Master admin",
+  role: "master",
+};
+
+function teamMemberMatchesMaster(
+  member: { email: string },
+  masterEmail: string
+): boolean {
+  const email = member.email.trim().toLowerCase();
+  return Boolean(masterEmail && email && email === masterEmail);
+}
+
+async function fetchPipelineAssignees(): Promise<PipelineAssignee[]> {
+  const [team, account] = await Promise.all([
+    fetch("/api/admin/team").then((response) => (response.ok ? response.json() : null)),
+    fetch("/api/admin/account").then((response) => (response.ok ? response.json() : null)),
+  ]);
+  const members = Array.isArray(team?.members) ? team.members : [];
+  const settings = account?.settings as { displayName?: string; email?: string } | undefined;
+  const masterEmail = settings?.email?.trim().toLowerCase() || "";
+
+  const people: PipelineAssignee[] = members.flatMap(
+    (member: { id?: unknown; name?: unknown; email?: unknown; role?: unknown }) => {
+      const role = String(member.role ?? "");
+      const name = String(member.name ?? "").trim();
+      const email = String(member.email ?? "").trim().toLowerCase();
+      if ((role !== "admin" && role !== "agent") || !name) return [];
+      if (teamMemberMatchesMaster({ email }, masterEmail)) return [];
+      return [{ id: String(member.id ?? name), name, role }];
+    }
+  );
+
+  const rank = (role: string) => (role === "admin" ? 1 : 2);
+  people.sort((a, b) => rank(a.role) - rank(b.role) || a.name.localeCompare(b.name));
+  return [MASTER_PIPELINE_ASSIGNEE, ...people];
+}
 
 type PipelineBoardProps = {
   opportunities: PipelineLead[];
@@ -105,6 +178,10 @@ type PipelineBoardProps = {
   onSave: (id: string, draft: JobDraft) => Promise<boolean>;
   onDelete: (id: string) => Promise<boolean>;
   onNote: (id: string, note: string) => Promise<boolean>;
+  onStartProduction: (
+    id: string,
+    options?: { skipClientEmail?: boolean }
+  ) => Promise<boolean>;
 };
 
 type BoardColumn = {
@@ -202,6 +279,8 @@ function needsNudge(row: PipelineLead) {
 }
 
 function jobDraft(row: PipelineLead): JobDraft {
+  const intake =
+    row.intake && typeof row.intake === "object" && !Array.isArray(row.intake) ? row.intake : {};
   return {
     name: row.clients?.display_name ?? "",
     company: row.clients?.company_name ?? "",
@@ -212,20 +291,43 @@ function jobDraft(row: PipelineLead): JobDraft {
     contact: row.preferred_contact ?? "",
     email: row.clients?.email ?? "",
     phone: row.clients?.phone ?? "",
+    address: String(intake.address ?? ""),
     website: row.clients?.website ?? "",
+    social: formatLeadSocial(intake),
   };
 }
 
-async function quoteDraftForLead(row: PipelineLead): Promise<DraftState> {
-  for (const id of [`quote-${row.id}`, `draft-${row.id}`]) {
-    try {
-      const loaded = await fetchRecordById(id);
-      const resolved = await resolveDraftStateForOpen(loaded.record);
-      if (resolved?.state) return { ...resolved.state, docType: "Quote" };
-    } catch {
-      // This job has no saved quote yet.
-    }
+function ExternalReferenceLink({
+  value,
+  className = "break-all font-medium text-[#0780f7] underline decoration-[#0780f7]/35 underline-offset-2 hover:text-[#0560b5]",
+}: {
+  value: string;
+  className?: string;
+}) {
+  const text = value.trim();
+  if (!text) return <>—</>;
+  const href = externalReferenceHref(text);
+  if (!href) return <span className="break-all text-zinc-900">{text}</span>;
+  return (
+    <a href={href} target="_blank" rel="noreferrer" className={className}>
+      {text}
+    </a>
+  );
+}
+
+function formatLeadSocial(intake: Record<string, unknown>): string {
+  const handle = String(intake.socialHandle ?? intake.social ?? "").trim();
+  const platform = String(intake.socialPlatform ?? "").trim();
+  if (platform && handle) {
+    const label =
+      SOCIAL_PLATFORMS.find((entry) => entry.id === platform)?.label ??
+      platform.charAt(0).toUpperCase() + platform.slice(1);
+    return `${label} · ${handle}`;
   }
+  return handle;
+}
+
+function stubQuoteFromLead(row: PipelineLead): DraftState {
   const details = jobDraft(row);
   const state = createDefaultState("Quote");
   state.taxRate = 0;
@@ -233,6 +335,7 @@ async function quoteDraftForLead(row: PipelineLead): Promise<DraftState> {
   state.client.companyName = details.company;
   state.client.email = details.email;
   state.client.phone = details.phone;
+  state.client.addressLine1 = details.address;
   state.client.url = details.website.replace(/^https?:\/\//, "");
   state.client.projectName = details.title;
   state.services = [
@@ -248,42 +351,19 @@ async function quoteDraftForLead(row: PipelineLead): Promise<DraftState> {
   return state;
 }
 
-async function projectPayTarget(opportunityId: string): Promise<{ id: string; balanceDue: number } | null> {
-  for (const id of [`quote-${opportunityId}`, `doc-${opportunityId}`]) {
-    try {
-      const loaded = await fetchRecordById(id);
-      const resolved = await resolveDraftStateForOpen(loaded.record);
-      if (!resolved?.state) continue;
-      return {
-        id: loaded.record.id,
-        balanceDue: calculateDraftTotals(resolved.state).balanceDue,
-      };
-    } catch {
-      // This job has no saved quote or invoice yet.
-    }
+async function resolveJobDocumentState(row: PipelineLead): Promise<DraftState> {
+  const loaded = await fetchJobLinkedDocument(row.id);
+  const localDraft = getDraft(row.id);
+  let state = loaded?.state ?? null;
+  if (localDraft?.state) {
+    state = state ? mergeDraftStates(state, localDraft.state) : localDraft.state;
   }
-  return null;
+  if (state && draftHasDocumentBody(state)) return state;
+  return stubQuoteFromLead(row);
 }
 
-async function ensureJobPaymentTarget(row: PipelineLead): Promise<{ id: string; balanceDue: number }> {
-  const existing = await projectPayTarget(row.id);
-  if (existing) return existing;
-  const state = await quoteDraftForLead(row);
-  await upsertStorageRecord({
-    id: `quote-${row.id}`,
-    binId: "quotes",
-    source: "invoice-app",
-    data: {
-      draftId: row.id,
-      docType: "Quote",
-      projectName: state.client.projectName,
-      documentNumber: state.client.documentNumber,
-      opportunityId: row.id,
-      state,
-    },
-  });
-  notifyStorageChanged();
-  return { id: `quote-${row.id}`, balanceDue: calculateDraftTotals(state).balanceDue };
+async function quoteDraftForLead(row: PipelineLead): Promise<DraftState> {
+  return resolveJobDocumentState(row);
 }
 
 async function recordWalletCollection(opportunityId: string, amount: number, note: string) {
@@ -309,6 +389,7 @@ export default function PipelineBoard({
   onSave,
   onDelete,
   onNote,
+  onStartProduction,
 }: PipelineBoardProps) {
   const [query, setQuery] = useState("");
   const [nudgeOnly, setNudgeOnly] = useState(false);
@@ -319,6 +400,7 @@ export default function PipelineBoard({
   const [heatOverrides, setHeatOverrides] = useState<Record<string, number>>({});
   const [placements, setPlacements] = useState<Record<string, string>>({});
   const [openId, setOpenId] = useState<string | null>(null);
+  const [handoffId, setHandoffId] = useState<string | null>(null);
   const [closedColumn, setClosedColumn] = useState<"won" | "lost" | null>(null);
   const [presets, setPresets] = useState<Record<string, CheckItem[]>>(STAGE_CHECKS);
   const [columnOrder, setColumnOrder] = useState<string[]>(DEFAULT_COLUMN_ORDER);
@@ -330,6 +412,7 @@ export default function PipelineBoard({
   const [phasesOpen, setPhasesOpen] = useState(false);
   const [phaseNote, setPhaseNote] = useState("");
   const [pulling, setPulling] = useState(false);
+  const [phasePages, setPhasePages] = useState<Record<string, number>>({});
   const draggingId = useRef<string | null>(null);
   const draggingColumn = useRef<string | null>(null);
   const phaseMenuRef = useRef<HTMLDivElement>(null);
@@ -345,7 +428,18 @@ export default function PipelineBoard({
   const scrollerRef = useRef<HTMLDivElement>(null);
   const pullCards = useRef(false);
 
-  const open = opportunities.filter((row) => !row.archived_at);
+  const open = opportunities.filter((row) => {
+    if (row.archived_at) return false;
+    const lifecycle = String(row.lifecycle ?? "");
+    if (lifecycle === "onboarding" || lifecycle === "deposit_paid" || lifecycle === "balance_paid") {
+      return false;
+    }
+    return true;
+  });
+
+  useEffect(() => {
+    setPhasePages({});
+  }, [query, nudgeOnly]);
 
   useEffect(() => {
     setOverrides((current) => {
@@ -590,6 +684,11 @@ export default function PipelineBoard({
 
   const needle = query.trim().toLowerCase();
   const openLead = open.find((row) => row.id === openId) ?? null;
+  const handoffLead = open.find((row) => row.id === handoffId) ?? null;
+
+  useEffect(() => {
+    if (handoffId && !handoffLead) setHandoffId(null);
+  }, [handoffId, handoffLead]);
 
   useEffect(() => {
     if (!phasesOpen) return;
@@ -863,26 +962,37 @@ export default function PipelineBoard({
                   {visible.length === 0 ? (
                     <p className="px-1 py-4 text-center text-xs text-zinc-400">No leads</p>
                   ) : (
-                    visible.map((row) => (
-                      <LeadCard
-                        key={row.id}
-                        row={row}
-                        stage={stageOf(row)}
-                        columnId={columnIdOf(row)}
-                        phases={visibleColumns.map((column) => ({ id: column.id, label: column.label }))}
-                        dimmed={nudgeOnly && !needsNudge(row)}
-                        onDragStart={(id) => {
-                          draggingId.current = id;
-                          draggingColumn.current = null;
-                        }}
-                        onSave={onSave}
-                        onDelete={onDelete}
-                        onStage={onStage}
-                        onMove={move}
-                        onHeat={(value) => setHeatOverrides((current) => ({ ...current, [row.id]: value }))}
-                        onOpen={() => setOpenId(row.id)}
+                    <>
+                      {slicePhasePage(visible, phasePages[column.id] ?? 0).map((row) => (
+                        <LeadCard
+                          key={row.id}
+                          row={row}
+                          stage={stageOf(row)}
+                          columnId={columnIdOf(row)}
+                          phases={visibleColumns.map((column) => ({ id: column.id, label: column.label }))}
+                          dimmed={nudgeOnly && !needsNudge(row)}
+                          onDragStart={(id) => {
+                            draggingId.current = id;
+                            draggingColumn.current = null;
+                          }}
+                          onSave={onSave}
+                          onDelete={onDelete}
+                          onStage={onStage}
+                          onMove={move}
+                          onHeat={(value) => setHeatOverrides((current) => ({ ...current, [row.id]: value }))}
+                          onOpen={() => setOpenId(row.id)}
+                          onOpenHandoff={() => setHandoffId(row.id)}
+                        />
+                      ))}
+                      <PhaseColumnPagination
+                        page={phasePages[column.id] ?? 0}
+                        total={visible.length}
+                        metaClassName={themeFor(column.id, phaseColors).meta}
+                        onPage={(nextPage) =>
+                          setPhasePages((current) => ({ ...current, [column.id]: nextPage }))
+                        }
                       />
-                    ))
+                    </>
                   )}
                 </div>
               )}
@@ -930,8 +1040,27 @@ export default function PipelineBoard({
           presets={presets}
           onClose={() => setOpenId(null)}
           onMove={move}
+          onStage={onStage}
           onSave={onSave}
           onDelete={onDelete}
+        />
+      ) : null}
+      {handoffLead ? (
+        <ProductionHandoffModal
+          row={handoffLead}
+          onClose={() => setHandoffId(null)}
+          onStartProduction={async (options) => {
+            const ok = await onStartProduction(handoffLead.id, options);
+            if (ok) {
+              setHandoffId(null);
+              setOpenId(null);
+            }
+            return ok;
+          }}
+          onComplete={() => {
+            setHandoffId(null);
+            setOpenId(null);
+          }}
         />
       ) : null}
       {presetColumn ? (
@@ -993,6 +1122,73 @@ const DEFAULT_PHASE_COLOR: Record<string, string> = {
 function shareWidth(part: number, total: number) {
   if (total <= 0 || part <= 0) return "0%";
   return `${(part / total) * 100}%`;
+}
+
+const PIPELINE_LEADS_PER_PAGE = 10;
+const PHASE_WORK_LEADS_PER_PAGE = 12;
+
+function phasePageCount(total: number, pageSize: number) {
+  if (total <= 0) return 1;
+  return Math.ceil(total / pageSize);
+}
+
+function clampPhasePage(page: number, total: number, pageSize: number) {
+  return Math.min(Math.max(0, page), phasePageCount(total, pageSize) - 1);
+}
+
+function slicePhasePage<T>(items: T[], page: number, pageSize = PIPELINE_LEADS_PER_PAGE): T[] {
+  const safePage = clampPhasePage(page, items.length, pageSize);
+  const start = safePage * pageSize;
+  return items.slice(start, start + pageSize);
+}
+
+function PhaseColumnPagination({
+  page,
+  total,
+  onPage,
+  pageSize = PIPELINE_LEADS_PER_PAGE,
+  metaClassName = "text-zinc-600",
+}: {
+  page: number;
+  total: number;
+  onPage: (page: number) => void;
+  pageSize?: number;
+  metaClassName?: string;
+}) {
+  const pages = phasePageCount(total, pageSize);
+  if (pages <= 1) return null;
+
+  const safePage = clampPhasePage(page, total, pageSize);
+  const from = safePage * pageSize + 1;
+  const to = Math.min(total, (safePage + 1) * pageSize);
+
+  return (
+    <div
+      className={`flex items-center justify-between gap-2 border-t border-black/5 pt-2 ${metaClassName}`}
+    >
+      <button
+        type="button"
+        className="rounded-md bg-white/90 px-2 py-1 text-[10px] font-semibold text-zinc-800 shadow-sm ring-1 ring-zinc-200/80 disabled:cursor-not-allowed disabled:opacity-40"
+        disabled={safePage <= 0}
+        onClick={() => onPage(safePage - 1)}
+      >
+        Prev
+      </button>
+      <p className="text-center text-[10px] font-medium tabular-nums">
+        {from}–{to} of {total}
+        <span className="mx-1 text-zinc-400">·</span>
+        {safePage + 1}/{pages}
+      </p>
+      <button
+        type="button"
+        className="rounded-md bg-white/90 px-2 py-1 text-[10px] font-semibold text-zinc-800 shadow-sm ring-1 ring-zinc-200/80 disabled:cursor-not-allowed disabled:opacity-40"
+        disabled={safePage >= pages - 1}
+        onClick={() => onPage(safePage + 1)}
+      >
+        Next
+      </button>
+    </div>
+  );
 }
 
 function PipelineGraphics({
@@ -1218,6 +1414,14 @@ function PhaseRow({
   onEdit: (columnId: string) => void;
 }) {
   const [open, setOpen] = useState(false);
+  const [page, setPage] = useState(0);
+
+  useEffect(() => {
+    setPage(0);
+  }, [column.id, rows.length]);
+
+  const pagedRows = slicePhasePage(rows, page, PHASE_WORK_LEADS_PER_PAGE);
+
   return (
     <article className={`flex flex-col gap-3 rounded-lg border px-3 py-2 ${theme.column}`}>
       <div className="flex items-center gap-3">
@@ -1286,18 +1490,29 @@ function PhaseRow({
         </ul>
       ) : null}
       {open && rows.length > 0 ? (
-        <ul className="grid grid-cols-[repeat(auto-fit,minmax(11rem,1fr))] gap-3">
-          {rows.map((row, index) => (
-            <PhaseJob
-              key={row.id}
-              row={row}
-              fahrenheit={heats[row.id] ?? leadHeat(row)}
-              items={lists[index].items}
-              done={lists[index].done}
-              onOpen={onOpen}
-            />
-          ))}
-        </ul>
+        <>
+          <ul className="grid grid-cols-[repeat(auto-fit,minmax(11rem,1fr))] gap-3">
+            {pagedRows.map((row) => {
+              const index = rows.findIndex((item) => item.id === row.id);
+              return (
+                <PhaseJob
+                  key={row.id}
+                  row={row}
+                  fahrenheit={heats[row.id] ?? leadHeat(row)}
+                  items={lists[index]?.items ?? []}
+                  done={lists[index]?.done ?? new Set()}
+                  onOpen={onOpen}
+                />
+              );
+            })}
+          </ul>
+          <PhaseColumnPagination
+            page={page}
+            total={rows.length}
+            pageSize={PHASE_WORK_LEADS_PER_PAGE}
+            onPage={setPage}
+          />
+        </>
       ) : null}
     </article>
   );
@@ -1547,6 +1762,8 @@ function ClosedDealsOverlay({
   onSaveNote: (id: string, note: string) => Promise<boolean>;
   onDelete: (id: string) => Promise<boolean>;
 }) {
+  const [page, setPage] = useState(0);
+
   useEffect(() => {
     function onKey(event: KeyboardEvent) {
       if (event.key === "Escape") onClose();
@@ -1554,6 +1771,12 @@ function ClosedDealsOverlay({
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [onClose]);
+
+  useEffect(() => {
+    setPage(0);
+  }, [columnId, leads.length]);
+
+  const pagedLeads = slicePhasePage(leads, page);
 
   const totalCents = leads.reduce((sum, row) => sum + row.estimated_value_cents, 0);
   const currency = leads.find((row) => row.currency)?.currency;
@@ -1596,17 +1819,22 @@ function ClosedDealsOverlay({
           {leads.length === 0 ? (
             <p className="text-sm text-zinc-500">No {label.toLowerCase()} deals.</p>
           ) : (
-            <ul className="divide-y divide-zinc-200 overflow-hidden rounded-lg border border-zinc-200">
-              {leads.map((row, index) => (
-                <ClosedDealNote
-                  key={row.id}
-                  row={row}
-                  zebra={index % 2 === 1}
-                  onSaveNote={onSaveNote}
-                  onDelete={onDelete}
-                />
-              ))}
-            </ul>
+            <>
+              <ul className="divide-y divide-zinc-200 overflow-hidden rounded-lg border border-zinc-200">
+                {pagedLeads.map((row, index) => (
+                  <ClosedDealNote
+                    key={row.id}
+                    row={row}
+                    zebra={index % 2 === 1}
+                    onSaveNote={onSaveNote}
+                    onDelete={onDelete}
+                  />
+                ))}
+              </ul>
+              <div className="mt-3">
+                <PhaseColumnPagination page={page} total={leads.length} onPage={setPage} />
+              </div>
+            </>
           )}
         </div>
       </div>
@@ -1615,6 +1843,147 @@ function ClosedDealsOverlay({
 
   if (typeof document === "undefined") return null;
   return createPortal(overlay, document.body);
+}
+
+function isImageMime(mime: string, name: string) {
+  if (mime.startsWith("image/")) return true;
+  return /\.(webp|png|jpe?g|gif|avif|svg)$/i.test(name);
+}
+
+function isPdfMime(mime: string, name: string) {
+  if (mime === "application/pdf") return true;
+  return name.toLowerCase().endsWith(".pdf");
+}
+
+function downloadLocalFile(file: File) {
+  const url = URL.createObjectURL(file);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = file.name;
+  link.click();
+  URL.revokeObjectURL(url);
+}
+
+function LocalFilePreviewModal({
+  file,
+  onClose,
+}: {
+  file: File;
+  onClose: () => void;
+}) {
+  const [objectUrl, setObjectUrl] = useState<string | null>(null);
+
+  useEffect(() => {
+    const url = URL.createObjectURL(file);
+    setObjectUrl(url);
+    return () => URL.revokeObjectURL(url);
+  }, [file]);
+
+  useEffect(() => {
+    function onKey(event: KeyboardEvent) {
+      if (event.key === "Escape") onClose();
+    }
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose]);
+
+  const image = isImageMime(file.type, file.name);
+  const pdf = isPdfMime(file.type, file.name);
+
+  return createPortal(
+    <div
+      className="fixed inset-0 z-[60] flex items-center justify-center bg-zinc-950/50 p-4"
+      onClick={onClose}
+    >
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label={file.name}
+        className="flex max-h-[90vh] w-full max-w-4xl flex-col overflow-hidden rounded-2xl border border-zinc-200 bg-white shadow-xl"
+        onClick={(event) => event.stopPropagation()}
+      >
+        <div className="flex items-center justify-between gap-3 border-b border-zinc-200 px-4 py-3">
+          <div className="min-w-0">
+            <h2 className="truncate text-sm font-semibold text-zinc-900">{file.name}</h2>
+            <p className="text-xs text-zinc-500">{formatBytes(file.size)}</p>
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              className="btn-outline text-xs"
+              onClick={() => downloadLocalFile(file)}
+            >
+              Download
+            </button>
+            <button type="button" className="btn-outline text-xs" onClick={onClose}>
+              Close
+            </button>
+          </div>
+        </div>
+        <div className="min-h-[200px] flex-1 overflow-auto bg-zinc-50 p-4">
+          {image && objectUrl ? (
+            // eslint-disable-next-line @next/next/no-img-element
+            <img
+              src={objectUrl}
+              alt={file.name}
+              className="mx-auto max-h-[70vh] max-w-full rounded-lg object-contain"
+            />
+          ) : pdf && objectUrl ? (
+            <iframe title={file.name} src={objectUrl} className="h-[70vh] w-full rounded-lg bg-white" />
+          ) : (
+            <div className="flex flex-col items-center justify-center gap-3 py-12 text-center text-sm text-zinc-600">
+              <AdminIcon name="documents" size={32} />
+              <p>Preview is not available for this file type.</p>
+              <button
+                type="button"
+                className="btn text-xs"
+                onClick={() => downloadLocalFile(file)}
+              >
+                Download file
+              </button>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>,
+    document.body
+  );
+}
+
+function AddLeadFileThumb({
+  file,
+  onOpen,
+}: {
+  file: File;
+  onOpen: () => void;
+}) {
+  const [thumbUrl, setThumbUrl] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!isImageMime(file.type, file.name)) {
+      setThumbUrl(null);
+      return;
+    }
+    const url = URL.createObjectURL(file);
+    setThumbUrl(url);
+    return () => URL.revokeObjectURL(url);
+  }, [file]);
+
+  return (
+    <button
+      type="button"
+      className="flex h-10 w-10 shrink-0 items-center justify-center overflow-hidden rounded-md border border-zinc-200 bg-zinc-50 hover:border-zinc-300"
+      onClick={onOpen}
+      aria-label={`Preview ${file.name}`}
+    >
+      {thumbUrl ? (
+        // eslint-disable-next-line @next/next/no-img-element
+        <img src={thumbUrl} alt="" className="h-full w-full object-cover" />
+      ) : (
+        <AdminIcon name="documents" size={18} />
+      )}
+    </button>
+  );
 }
 
 function AddLeadForm({
@@ -1629,6 +1998,27 @@ function AddLeadForm({
   const [error, setError] = useState("");
   const [createdId, setCreatedId] = useState<string | null>(null);
   const [heatF, setHeatF] = useState(66);
+  const [previewFile, setPreviewFile] = useState<File | null>(null);
+  const [assignees, setAssignees] = useState<PipelineAssignee[]>([]);
+  const [assigneeId, setAssigneeId] = useState("");
+  const [socialPlatform, setSocialPlatform] = useState<(typeof SOCIAL_PLATFORMS)[number]["id"]>(
+    "instagram"
+  );
+  const [phone, setPhone] = useState("");
+
+  useEffect(() => {
+    let cancelled = false;
+    void fetchPipelineAssignees()
+      .then((people) => {
+        if (cancelled) return;
+        setAssignees(people);
+        setAssigneeId((current) => current || MASTER_PIPELINE_ASSIGNEE.id);
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   function addFiles(list: File[]) {
     setFiles((current) => [...current, ...list].slice(0, 20));
@@ -1648,10 +2038,18 @@ function AddLeadForm({
           setSaving(true);
           setError("");
           void (async () => {
+            const assignee = assignees.find((person) => person.id === assigneeId);
             const id = createdId ?? (await onCreate({
               displayName: String(form.get("displayName") ?? ""),
               title: String(form.get("title") ?? ""),
               email: String(form.get("email") ?? ""),
+              phone,
+              address: String(form.get("address") ?? ""),
+              website: String(form.get("website") ?? ""),
+              socialPlatform: String(form.get("socialPlatform") ?? socialPlatform),
+              socialHandle: String(form.get("socialHandle") ?? ""),
+              ownerProfileId: assigneeId,
+              assigneeName: assignee?.name ?? "",
               source: String(form.get("source") ?? "manual"),
               temperatureF: String(heatF),
             }))?.opportunityId ?? null;
@@ -1701,15 +2099,106 @@ function AddLeadForm({
         </div>
         <input name="displayName" required className="field" placeholder="Name" aria-label="Lead name" disabled={saving || Boolean(createdId)} />
         <input name="title" required className="field" placeholder="Project" aria-label="Project" disabled={saving || Boolean(createdId)} />
-        <input name="email" type="email" className="field" placeholder="Email" aria-label="Email" disabled={saving || Boolean(createdId)} />
+        <div className="flex min-w-0 items-stretch gap-2">
+          <input
+            name="email"
+            type="email"
+            className="field min-w-0 flex-1 basis-0"
+            placeholder="Email"
+            aria-label="Email"
+            disabled={saving || Boolean(createdId)}
+          />
+          <input
+            name="phone"
+            type="tel"
+            inputMode="tel"
+            autoComplete="tel"
+            className="field min-w-0 flex-1 basis-0"
+            placeholder="(555) 555-5555"
+            aria-label="Phone"
+            value={phone}
+            disabled={saving || Boolean(createdId)}
+            onChange={(event) => setPhone(formatPhoneNumber(event.target.value))}
+          />
+        </div>
+        <input
+          name="address"
+          className="field"
+          placeholder="Street address, city, state"
+          aria-label="Address"
+          disabled={saving || Boolean(createdId)}
+        />
+        <input
+          name="website"
+          className="field"
+          placeholder="Website or Google Business / Maps link"
+          aria-label="Website or Google link"
+          disabled={saving || Boolean(createdId)}
+        />
+        <div className="flex min-w-0 items-stretch gap-2">
+          <div className="w-[8.75rem] shrink-0 sm:w-[9.25rem]">
+            <select
+              name="socialPlatform"
+              className="select-field h-full"
+              aria-label="Social platform"
+              value={socialPlatform}
+              disabled={saving || Boolean(createdId)}
+              onChange={(event) =>
+                setSocialPlatform(event.target.value as (typeof SOCIAL_PLATFORMS)[number]["id"])
+              }
+            >
+              {SOCIAL_PLATFORMS.map((platform) => (
+                <option key={platform.id} value={platform.id}>
+                  {platform.label}
+                </option>
+              ))}
+            </select>
+          </div>
+          <input
+            name="socialHandle"
+            className="field min-w-0 flex-1 basis-0"
+            placeholder="@handle or profile URL"
+            aria-label="Social media handle"
+            disabled={saving || Boolean(createdId)}
+          />
+        </div>
+        <label className="block text-xs font-medium text-zinc-600">
+          Assign to
+          <select
+            className="select-field mt-1"
+            aria-label="Team member"
+            value={assigneeId}
+            disabled={saving || Boolean(createdId) || assignees.length === 0}
+            onChange={(event) => setAssigneeId(event.target.value)}
+          >
+            {assignees.length === 0 ? (
+              <option value="">Loading team…</option>
+            ) : (
+              assignees.map((person) => (
+                <option key={person.id} value={person.id}>
+                  {person.name}
+                </option>
+              ))
+            )}
+          </select>
+        </label>
         <HeatSlider value={heatF} onChange={setHeatF} disabled={saving || Boolean(createdId)} />
-        <select name="source" className="select-field" aria-label="Source" defaultValue="manual" disabled={saving || Boolean(createdId)}>
-          {SOURCE_OPTIONS.map(([value, label]) => (
-            <option key={value} value={value}>
-              {label}
-            </option>
-          ))}
-        </select>
+        <label className="block text-xs font-medium text-zinc-600">
+          Form of Communication
+          <select
+            name="source"
+            className="select-field mt-1"
+            aria-label="Form of communication"
+            defaultValue="manual"
+            disabled={saving || Boolean(createdId)}
+          >
+            {SOURCE_OPTIONS.map(([value, label]) => (
+              <option key={value} value={value}>
+                {label}
+              </option>
+            ))}
+          </select>
+        </label>
         <div
           className="rounded-lg border border-dashed border-zinc-300 px-3 py-4 text-center text-xs text-zinc-500"
           onDragOver={(event) => event.preventDefault()}
@@ -1734,21 +2223,44 @@ function AddLeadForm({
           </label>
         </div>
         {files.length ? (
-          <ul className="space-y-1 text-sm text-zinc-700">
+          <ul className="divide-y divide-zinc-100 rounded-xl border border-zinc-200 text-sm text-zinc-700">
             {files.map((file, index) => (
-              <li key={`${file.name}-${index}`} className="flex items-center justify-between gap-2">
-                <span className="min-w-0 truncate">{file.name}</span>
+              <li
+                key={`${file.name}-${file.size}-${index}`}
+                className="flex items-center gap-3 px-3 py-2"
+              >
+                <AddLeadFileThumb file={file} onOpen={() => setPreviewFile(file)} />
                 <button
                   type="button"
-                  className="text-xs text-zinc-500"
+                  className="min-w-0 flex-1 truncate text-left text-zinc-800 hover:text-blue-700"
+                  onClick={() => setPreviewFile(file)}
+                >
+                  {file.name}
+                  <span className="ml-2 text-xs text-zinc-400">{formatBytes(file.size)}</span>
+                </button>
+                <button
+                  type="button"
+                  className="text-xs text-zinc-500 hover:text-zinc-900"
+                  onClick={() => downloadLocalFile(file)}
+                >
+                  Download
+                </button>
+                <button
+                  type="button"
+                  className="text-xs text-zinc-500 hover:text-rose-700"
                   disabled={saving}
-                  onClick={() => setFiles((current) => current.filter((_, item) => item !== index))}
+                  onClick={() =>
+                    setFiles((current) => current.filter((_, itemIndex) => itemIndex !== index))
+                  }
                 >
                   Remove
                 </button>
               </li>
             ))}
           </ul>
+        ) : null}
+        {previewFile ? (
+          <LocalFilePreviewModal file={previewFile} onClose={() => setPreviewFile(null)} />
         ) : null}
         {error ? <p className="text-sm text-rose-700">{error}</p> : null}
         <div className="flex justify-end gap-2">
@@ -1776,6 +2288,7 @@ function LeadCard({
   onMove,
   onHeat,
   onOpen,
+  onOpenHandoff,
 }: {
   row: PipelineLead;
   stage: SalesStage;
@@ -1789,6 +2302,7 @@ function LeadCard({
   onMove: (id: string, columnId: string) => Promise<boolean>;
   onHeat: (value: number) => void;
   onOpen: () => void;
+  onOpenHandoff: () => void;
 }) {
   const [open, setOpen] = useState(false);
   const [editing, setEditing] = useState(false);
@@ -1809,6 +2323,7 @@ function LeadCard({
   const phaseIndex = phases.findIndex((phase) => phase.id === columnId);
   const previousPhase = phaseIndex > 0 ? phases[phaseIndex - 1] : null;
   const nextPhase = phaseIndex >= 0 && phaseIndex < phases.length - 1 ? phases[phaseIndex + 1] : null;
+  const isWonColumn = columnId === "won";
   const age = daysInStage(row.updated_at);
   const followUp = Boolean(row.follow_up_on && row.follow_up_on <= todayIso());
   const stale = age >= 7;
@@ -1969,7 +2484,16 @@ function LeadCard({
             {detailRows.map(([label, value]) => (
               <div key={label} className="min-w-0">
                 <dt className="text-[10px] font-semibold uppercase tracking-wide text-zinc-400">{label}</dt>
-                <dd className="truncate text-zinc-800">{value || "—"}</dd>
+                <dd className={label === "Website" ? "min-w-0 text-zinc-800" : "truncate text-zinc-800"}>
+                  {label === "Website" ? (
+                    <ExternalReferenceLink
+                      value={value}
+                      className="block truncate text-[#0780f7] underline decoration-[#0780f7]/35 underline-offset-2 hover:text-[#0560b5]"
+                    />
+                  ) : (
+                    value || "—"
+                  )}
+                </dd>
               </div>
             ))}
           </dl>
@@ -2137,14 +2661,27 @@ function LeadCard({
           >
             {openingPayment ? "Opening…" : "Payment"}
           </button>
-          <button
-            type="button"
-            className="btn-outline min-w-0 flex-1 whitespace-nowrap px-2 py-1 text-[11px]"
-            disabled={saving || !nextPhase}
-            onClick={() => void shiftPhase(nextPhase)}
-          >
-            Next
-          </button>
+          {isWonColumn ? (
+            <button
+              type="button"
+              className="btn min-w-0 flex-1 truncate px-1.5 py-1 text-[10px] leading-tight"
+              disabled={saving}
+              title="Start production — opens Projects and leaves the pipeline"
+              aria-label="Start production"
+              onClick={() => onOpenHandoff()}
+            >
+              Produce
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="btn-outline min-w-0 flex-1 whitespace-nowrap px-2 py-1 text-[11px]"
+              disabled={saving || !nextPhase}
+              onClick={() => void shiftPhase(nextPhase)}
+            >
+              Next
+            </button>
+          )}
         </div>
         {paying && payRecordId ? (
           <AdminPaymentControls
@@ -2750,44 +3287,127 @@ function fileSize(bytes: number) {
 
 function LeadDomains({ intake }: { intake: PipelineLead["intake"] }) {
   if (!intake) return null;
-  const owned = intake.ownsDomain === "yes" ? String(intake.domain ?? "").trim() : "";
-  const preferred = Array.isArray(intake.preferredDomains)
-    ? intake.preferredDomains.map((name) => String(name ?? "").trim()).filter(Boolean)
-    : [];
   const checks = Array.isArray(intake.domainChecks)
     ? (intake.domainChecks as Array<{ domain?: unknown; status?: unknown; priceUsd?: unknown }>).filter(
         (check) => typeof check?.domain === "string",
       )
     : [];
-  if (!owned && !preferred.length && !checks.length) return null;
+  if (!checks.length) return null;
   return (
     <div className="sm:col-span-2">
-      <dt className="text-[10px] font-semibold uppercase tracking-wide text-zinc-400">Domain</dt>
-      <dd className="mt-1 space-y-1.5 text-sm text-zinc-900">
-        {owned ? <p>Owns {owned}</p> : null}
-        {preferred.length ? <p>Preferred: {preferred.join(", ")}</p> : null}
-        {checks.length ? (
-          <div className="flex flex-wrap gap-1.5">
-            {checks.map((check) => {
-              const status = String(check.status);
-              const tone =
-                status === "available"
-                  ? "bg-emerald-50 text-emerald-800"
-                  : status === "unavailable"
-                    ? "bg-rose-50 text-rose-700"
-                    : "bg-zinc-100 text-zinc-600";
-              const label = status === "available" ? "available" : status === "unavailable" ? "taken" : "unconfirmed";
-              const price = status === "available" && typeof check.priceUsd === "number" ? ` · $${check.priceUsd}/yr` : "";
-              return (
-                <span key={String(check.domain)} className={`rounded-full px-2 py-0.5 text-xs font-medium ${tone}`}>
-                  {String(check.domain)} {label}
-                  {price}
-                </span>
-              );
-            })}
-          </div>
-        ) : null}
+      <dt className="text-[10px] font-semibold uppercase tracking-wide text-zinc-400">Domain availability</dt>
+      <dd className="mt-1 flex flex-wrap gap-1.5 text-sm text-zinc-900">
+        {checks.map((check) => {
+          const status = String(check.status);
+          const tone =
+            status === "available"
+              ? "bg-emerald-50 text-emerald-800"
+              : status === "unavailable"
+                ? "bg-rose-50 text-rose-700"
+                : "bg-zinc-100 text-zinc-600";
+          const label = status === "available" ? "available" : status === "unavailable" ? "taken" : "unconfirmed";
+          const price = status === "available" && typeof check.priceUsd === "number" ? ` · $${check.priceUsd}/yr` : "";
+          return (
+            <span key={String(check.domain)} className={`rounded-full px-2 py-0.5 text-xs font-medium ${tone}`}>
+              {String(check.domain)} {label}
+              {price}
+            </span>
+          );
+        })}
       </dd>
+    </div>
+  );
+}
+
+function quoteHasDocument(state: DraftState): boolean {
+  return draftHasDocumentBody(state) || calculateDraftTotals(state).grandTotal > 0;
+}
+
+function JobQuoteSummary({
+  state,
+  previewKey,
+  printing,
+  onPrint,
+  onEditDocument,
+  editingDocument,
+}: {
+  state: DraftState;
+  previewKey: string;
+  printing: boolean;
+  onPrint: () => void;
+  onEditDocument: () => void;
+  editingDocument: boolean;
+}) {
+  const [previewOpen, setPreviewOpen] = useState(false);
+
+  if (!quoteHasDocument(state)) {
+    return (
+      <div className="mt-3 rounded-xl border border-dashed border-zinc-200 px-4 py-3 text-sm text-zinc-500">
+        <p>No line items yet.</p>
+        <button
+          type="button"
+          className="btn mt-2 text-xs"
+          disabled={editingDocument}
+          onClick={onEditDocument}
+        >
+          {editingDocument ? "Opening…" : `Open ${state.docType.toLowerCase()} editor`}
+        </button>
+      </div>
+    );
+  }
+
+  const docLabel = `${state.docType} · ${state.client.documentNumber || "Draft"}`;
+
+  return (
+    <div className="mt-3 overflow-hidden rounded-xl border border-zinc-200 bg-zinc-100">
+      <div
+        className={`flex flex-wrap items-center justify-between gap-2 bg-white px-4 py-3 ${
+          previewOpen ? "border-b border-zinc-200" : ""
+        }`}
+      >
+        <button
+          type="button"
+          className="flex min-w-0 flex-1 items-center gap-2 text-left"
+          aria-expanded={previewOpen}
+          aria-label={previewOpen ? `Collapse ${docLabel}` : `Expand ${docLabel}`}
+          onClick={() => setPreviewOpen((value) => !value)}
+        >
+          <AdminIcon
+            name="chevron-down"
+            size={14}
+            className={`shrink-0 text-zinc-500 transition-transform ${previewOpen ? "rotate-180" : ""}`}
+          />
+          <p className="truncate text-[10px] font-semibold uppercase tracking-wide text-zinc-500">
+            {docLabel}
+          </p>
+        </button>
+        <div className="flex flex-wrap gap-2">
+          <button
+            type="button"
+            className="btn-outline text-xs"
+            disabled={printing}
+            onClick={onPrint}
+          >
+            {printing ? "Preparing…" : "Print / PDF"}
+          </button>
+          <button
+            type="button"
+            className="btn text-xs"
+            disabled={editingDocument}
+            onClick={onEditDocument}
+          >
+            {editingDocument ? "Opening…" : "Edit quote / invoice"}
+          </button>
+        </div>
+      </div>
+      {previewOpen ? (
+        <div className="max-h-[min(70vh,820px)] overflow-y-auto p-3 sm:p-4">
+          <InvoiceDocumentPreview
+            state={state}
+            previewId={`job-document-preview-${previewKey}`}
+          />
+        </div>
+      ) : null}
     </div>
   );
 }
@@ -2799,6 +3419,7 @@ function LeadOverlay({
   presets,
   onClose,
   onMove,
+  onStage,
   onSave,
   onDelete,
 }: {
@@ -2808,6 +3429,7 @@ function LeadOverlay({
   presets: Record<string, CheckItem[]>;
   onClose: () => void;
   onMove: (id: string, columnId: string) => Promise<boolean>;
+  onStage: PipelineBoardProps["onStage"];
   onSave: PipelineBoardProps["onSave"];
   onDelete: PipelineBoardProps["onDelete"];
 }) {
@@ -2820,6 +3442,12 @@ function LeadOverlay({
   const [files, setFiles] = useState(initial.files);
   const [moving, setMoving] = useState(false);
   const [drafting, setDrafting] = useState(false);
+  const [editingDoc, setEditingDoc] = useState(false);
+  const [jobDocument, setJobDocument] = useState<{
+    id: string;
+    docType: "Quote" | "Invoice";
+  } | null>(null);
+  const [sendingQuote, setSendingQuote] = useState(false);
   const [addingTask, setAddingTask] = useState(false);
   const [taskDraft, setTaskDraft] = useState("");
   const [note, setNote] = useState("");
@@ -2831,6 +3459,12 @@ function LeadOverlay({
   const [openingPayment, setOpeningPayment] = useState(false);
   const [payRecordId, setPayRecordId] = useState<string | null>(null);
   const [balanceDue, setBalanceDue] = useState<number | null>(null);
+  const [quoteState, setQuoteState] = useState<DraftState | null>(null);
+  const [printingQuote, setPrintingQuote] = useState(false);
+  const [storageFiles, setStorageFiles] = useState<StorageFile[]>([]);
+  const [storagePreview, setStoragePreview] = useState<StorageFile | null>(null);
+  const [storageFileError, setStorageFileError] = useState("");
+  const [uploadingFiles, setUploadingFiles] = useState(false);
   const index = pipelineColumns.findIndex((column) => column.id === columnId);
   const column = pipelineColumns[index] ??
     pipelineColumns[0] ?? { id: columnId, label: "Phase", stage: null };
@@ -2844,27 +3478,11 @@ function LeadOverlay({
 
   useEffect(() => {
     let stop = false;
-    void Promise.all([
-      fetch("/api/admin/team").then((response) => (response.ok ? response.json() : null)),
-      fetch("/api/admin/account").then((response) => (response.ok ? response.json() : null)),
-    ]).then(([team, account]) => {
-      if (stop) return;
-      const members = Array.isArray(team?.members) ? team.members : [];
-      const people: { id: string; name: string; role: string; email: string }[] = members.flatMap((member: { id?: unknown; name?: unknown; email?: unknown; role?: unknown }) => {
-        const role = String(member.role ?? "");
-        const name = String(member.name ?? "").trim();
-        if ((role !== "admin" && role !== "agent") || !name) return [];
-        return [{ id: String(member.id ?? name), name, role, email: String(member.email ?? "").trim().toLowerCase() }];
-      });
-      const settings = account?.settings as { displayName?: string; email?: string } | undefined;
-      const masterName = settings?.displayName?.trim() || "";
-      const masterEmail = settings?.email?.trim().toLowerCase() || "";
-      const listed = people.some((person) => person.name === masterName || (masterEmail !== "" && person.email === masterEmail));
-      if (masterName && !listed) people.unshift({ id: "master", name: masterName, role: "master", email: masterEmail });
-      const rank = (role: string) => (role === "master" ? 0 : role === "admin" ? 1 : 2);
-      people.sort((a, b) => rank(a.role) - rank(b.role) || a.name.localeCompare(b.name));
-      setAssignees(people.map(({ id, name, role }) => ({ id, name, role })));
-    }).catch(() => undefined);
+    void fetchPipelineAssignees()
+      .then((people) => {
+        if (!stop) setAssignees(people);
+      })
+      .catch(() => undefined);
     return () => {
       stop = true;
     };
@@ -2872,15 +3490,144 @@ function LeadOverlay({
 
   useEffect(() => {
     let stop = false;
-    void projectPayTarget(row.id).then((target) => {
-      if (stop || !target) return;
+    void (async () => {
+      const target = await projectPayTarget(row.id);
+      if (stop) return;
+      if (!target) {
+        setJobDocument(null);
+        return;
+      }
       setPayRecordId(target.id);
       setBalanceDue(target.balanceDue);
-    });
+      try {
+        const loaded = await fetchRecordById(target.id);
+        const docType =
+          loaded.record.data.docType === "Invoice" ? "Invoice" : "Quote";
+        setJobDocument({ id: target.id, docType });
+      } catch {
+        setJobDocument({
+          id: target.id,
+          docType: target.id.startsWith("doc-") ? "Invoice" : "Quote",
+        });
+      }
+    })();
     return () => {
       stop = true;
     };
   }, [row.id]);
+
+  useEffect(() => {
+    let stop = false;
+    void (async () => {
+      const state = await resolveJobDocumentState(row);
+      if (!stop) setQuoteState(state);
+    })();
+    return () => {
+      stop = true;
+    };
+  }, [row.id, row.updated_at]);
+
+  useEffect(() => {
+    let stop = false;
+    const params = new URLSearchParams({ entityType: "lead", entityId: row.id });
+    void storageFetch<{ files: StorageFile[] }>(`/api/storage/files?${params.toString()}`)
+      .then((body) => {
+        if (!stop) setStorageFiles(body.files);
+      })
+      .catch((err: unknown) => {
+        if (!stop) {
+          setStorageFileError(err instanceof Error ? err.message : "Could not load files.");
+        }
+      });
+    return () => {
+      stop = true;
+    };
+  }, [row.id]);
+
+  async function loadLeadStorageFiles() {
+    const params = new URLSearchParams({ entityType: "lead", entityId: row.id });
+    const body = await storageFetch<{ files: StorageFile[] }>(
+      `/api/storage/files?${params.toString()}`
+    );
+    setStorageFiles(body.files);
+  }
+
+  async function uploadLeadFiles(list: File[]) {
+    if (list.length === 0) return;
+    setUploadingFiles(true);
+    setStorageFileError("");
+    try {
+      for (const file of list) {
+        const session = await storageFetch<
+          | { alreadyDone: true }
+          | { alreadyDone: false; sessionId: string; signedUrl: string }
+        >("/api/storage/upload/init", {
+          method: "POST",
+          body: JSON.stringify({
+            filename: file.name,
+            size: file.size,
+            mime: file.type,
+            entityType: "lead",
+            entityId: row.id,
+            visibility: "internal",
+            idempotencyKey: crypto.randomUUID(),
+          }),
+        });
+        if (!session.alreadyDone) {
+          await putSigned(session.signedUrl, file, () => undefined);
+          await storageFetch("/api/storage/upload/finalize", {
+            method: "POST",
+            body: JSON.stringify({ sessionId: session.sessionId }),
+          });
+        }
+      }
+      await loadLeadStorageFiles();
+    } catch (err: unknown) {
+      setStorageFileError(err instanceof Error ? err.message : "Upload failed.");
+    } finally {
+      setUploadingFiles(false);
+    }
+  }
+
+  async function downloadStorageFile(file: StorageFile) {
+    const body = await storageFetch<{ url: string | null }>(
+      `/api/storage/files/${file.id}/download`,
+      { method: "POST" }
+    );
+    if (body.url) window.open(body.url, "_blank", "noopener,noreferrer");
+  }
+
+  async function printJobQuote() {
+    if (!quoteState) return;
+    setPrintingQuote(true);
+    try {
+      await downloadPdf(`job-document-preview-${row.id}`, "", quoteState);
+    } catch (error) {
+      setNote(error instanceof Error ? error.message : "Could not prepare the PDF.");
+    } finally {
+      setPrintingQuote(false);
+    }
+  }
+
+  async function openJobDocumentEditor() {
+    setEditingDoc(true);
+    setNote("");
+    try {
+      const state = quoteState ?? (await resolveJobDocumentState(row));
+      const linked = await fetchJobLinkedDocument(row.id);
+      const draftId = linked?.draftId ?? row.id;
+
+      storeAdminReturnPath();
+      window.sessionStorage.setItem("overdrive-quote-opportunity", row.id);
+      primeOpenedSubmission({ state, draftId });
+      const docParam = state.docType === "Invoice" ? "invoice" : "quote";
+      router.push(`/invoice?doc=${docParam}&opportunity=${row.id}&edit=job`);
+    } catch {
+      setNote("Could not open this document for editing.");
+    } finally {
+      setEditingDoc(false);
+    }
+  }
 
   async function openPayment() {
     if (paying) {
@@ -2986,11 +3733,65 @@ function LeadOverlay({
     if (!ok) setNote("Could not move this job.");
   }
 
+  async function sendQuoteToClient() {
+    const email = details.email.trim();
+    if (!email) {
+      setNote("Add a client email before sending the quote.");
+      return;
+    }
+    setSendingQuote(true);
+    setNote("");
+    try {
+      const state = await quoteDraftForLead(row);
+      if (calculateDraftTotals(state).grandTotal <= 0) {
+        setNote("Add a price before sending the quote to the client.");
+        return;
+      }
+      const { draftId } = await finalizeCompletedQuote(state, row.id);
+      const expires = new Date();
+      expires.setUTCDate(expires.getUTCDate() + 14);
+      await readJson(
+        await fetch("/api/crm/quotes", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            opportunityId: row.id,
+            state,
+            legacyRecordId: `quote-${draftId}`,
+            depositType: "percent",
+            depositPercent: 50,
+            revisionAllowance: 3,
+            expiresOn: expires.toISOString().slice(0, 10),
+            scopeSummary: state.notes.trim() || state.client.projectName,
+            scheduleNotes: "3–5 business days after the deposit is paid.",
+            terms: "50% deposit to start. 50% before launch. Three revision rounds included.",
+          }),
+        })
+      );
+      const moved = await onStage(row.id, "quote_sent");
+      if (!moved) {
+        setNote("The quote was saved, but the job could not be marked sent.");
+        return;
+      }
+      setNote(`Quote sent to ${email}. The price is on that client's portal.`);
+    } catch (error) {
+      setNote(error instanceof Error ? error.message : "Could not send the quote.");
+    } finally {
+      setSendingQuote(false);
+    }
+  }
+
   async function openDraft() {
     setDrafting(true);
     storeAdminReturnPath();
     window.sessionStorage.setItem("overdrive-quote-opportunity", row.id);
     try {
+      const linked = await fetchJobLinkedDocument(row.id);
+      if (linked) {
+        primeOpenedSubmission(linked);
+        router.push(`/invoice?doc=quote&opportunity=${row.id}&edit=job`);
+        return;
+      }
       const loaded = await fetchRecordById(`quote-${row.id}`);
       const opened = await openSubmissionInEditor(loaded.record);
       if (opened) {
@@ -3015,10 +3816,7 @@ function LeadOverlay({
         },
       ];
       state.notes = [details.budget, details.timeline, details.contact].filter(Boolean).join(" · ");
-      window.sessionStorage.setItem(
-        "overdrive-open-submission",
-        JSON.stringify({ state, draftId: row.id })
-      );
+      primeOpenedSubmission({ state, draftId: row.id });
       router.push(`/invoice?doc=quote&opportunity=${row.id}`);
       return;
     }
@@ -3034,7 +3832,7 @@ function LeadOverlay({
         role="dialog"
         aria-modal="true"
         aria-labelledby="lead-job-title"
-        className="w-full max-w-3xl rounded-2xl border border-zinc-200 bg-white shadow-xl"
+        className="w-full max-w-5xl rounded-2xl border border-zinc-200 bg-white shadow-xl"
         onClick={(event) => event.stopPropagation()}
       >
         <header className="flex items-start justify-between gap-4 border-b border-zinc-200 px-5 py-4">
@@ -3045,16 +3843,26 @@ function LeadOverlay({
             </h2>
             <p className="truncate text-sm text-zinc-600">{details.title}</p>
           </div>
-          <div className="flex shrink-0 items-center gap-2">
+          <div className="flex shrink-0 flex-wrap items-center justify-end gap-2">
+            <button
+              type="button"
+              className="btn text-xs"
+              disabled={sendingQuote}
+              onClick={() => void sendQuoteToClient()}
+            >
+              {sendingQuote ? "Sending…" : "Send quote to client"}
+            </button>
             <button
               type="button"
               className="btn-outline text-xs"
-              onClick={() => {
-                setJobEdit(jobDraft(row));
-                setEditingJob((value) => !value);
-              }}
+              disabled={editingDoc || drafting}
+              onClick={() => void openJobDocumentEditor()}
             >
-              Edit
+              {editingDoc || drafting
+                ? "Opening…"
+                : jobDocument
+                  ? `Edit ${jobDocument.docType.toLowerCase()}`
+                  : "Edit"}
             </button>
             <button
               type="button"
@@ -3121,6 +3929,25 @@ function LeadOverlay({
                 ? `${column.label} is ready to move ahead.`
                 : `Check every item in ${column.label} to move this job ahead.`}
             </p>
+          </section>
+
+          <section>
+            <h3 className="text-sm font-semibold text-zinc-900">Quote / invoice</h3>
+            <p className="mt-1 text-xs text-zinc-500">
+              Same document as in the editor — line items, stack, systems, and totals.
+            </p>
+            {quoteState ? (
+              <JobQuoteSummary
+                state={quoteState}
+                previewKey={row.id}
+                printing={printingQuote}
+                onPrint={() => void printJobQuote()}
+                onEditDocument={() => void openJobDocumentEditor()}
+                editingDocument={editingDoc || drafting}
+              />
+            ) : (
+              <p className="mt-3 text-sm text-zinc-500">Loading document…</p>
+            )}
           </section>
 
           <section>
@@ -3256,7 +4083,7 @@ function LeadOverlay({
                     <optgroup key={group.label} label={group.label}>
                       {people.map((person) => (
                         <option key={person.id} value={person.name}>
-                          {person.name} · {person.role}
+                          {person.name}
                         </option>
                       ))}
                     </optgroup>
@@ -3315,15 +4142,31 @@ function LeadOverlay({
             ) : (
               <dl className="mt-2 grid gap-x-4 gap-y-3 rounded-xl border border-zinc-200 px-4 py-3 sm:grid-cols-2">
                 {JOB_FIELDS.map(([key, label]) => (
-                  <div key={key}>
+                  <div key={key} className={key === "website" ? "sm:col-span-2" : undefined}>
                     <dt className="text-[10px] font-semibold uppercase tracking-wide text-zinc-400">{label}</dt>
-                    <dd className="text-sm text-zinc-900">{details[key] || "—"}</dd>
+                    <dd className="text-sm text-zinc-900">
+                      {key === "website" ? (
+                        <ExternalReferenceLink value={details.website} />
+                      ) : (
+                        details[key] || "—"
+                      )}
+                    </dd>
                   </div>
                 ))}
                 <div className="sm:col-span-2">
                   <dt className="text-[10px] font-semibold uppercase tracking-wide text-zinc-400">Description</dt>
                   <dd className="text-sm text-zinc-900">{row.description?.trim() || "—"}</dd>
                 </div>
+                {quoteFormDetails(row.intake)
+                  .filter((detail) => !["Name", "Email", "Phone", "Service", "Project", "Description", "Prefers", "Timeline", "Budget", "Website", "Company"].includes(detail.label))
+                  .map((detail) => (
+                    <div key={detail.label} className={detail.value.includes("\n") ? "sm:col-span-2" : undefined}>
+                      <dt className="text-[10px] font-semibold uppercase tracking-wide text-zinc-400">{detail.label}</dt>
+                      <dd className="text-sm text-zinc-900">
+                        <QuoteDetailValue label={detail.label} value={detail.value} />
+                      </dd>
+                    </div>
+                  ))}
                 <LeadDomains intake={row.intake} />
               </dl>
             )}
@@ -3332,57 +4175,90 @@ function LeadOverlay({
           <section>
             <div className="flex items-center justify-between gap-3">
               <h3 className="text-sm font-semibold text-zinc-900">Job files</h3>
-              <label className="btn-outline cursor-pointer text-xs">
-                Add file
+              <label className={`btn-outline cursor-pointer text-xs ${uploadingFiles ? "pointer-events-none opacity-60" : ""}`}>
+                {uploadingFiles ? "Uploading…" : "Add file"}
                 <input
                   type="file"
+                  multiple
                   className="sr-only"
+                  disabled={uploadingFiles}
                   onChange={(event) => {
                     const picked = Array.from(event.target.files ?? []);
                     event.target.value = "";
                     if (picked.length === 0) return;
-                    const next = [
-                      ...files,
-                      ...picked.map((file) => ({ name: file.name, size: file.size })),
-                    ].slice(0, 20);
-                    setFiles(next);
-                    void persist({ checks, tasks, agent, files: next }).catch((error: unknown) => {
-                      setNote(error instanceof Error ? error.message : "Could not save the file list.");
-                    });
+                    void uploadLeadFiles(picked);
                   }}
                 />
               </label>
             </div>
-            {files.length === 0 ? (
+            {storageFileError ? (
+              <p className="mt-2 text-xs text-rose-700">{storageFileError}</p>
+            ) : null}
+            {storageFiles.length === 0 &&
+            files.filter(
+              (legacy) => !storageFiles.some((stored) => stored.name === legacy.name)
+            ).length === 0 ? (
               <p className="mt-2 text-sm text-zinc-500">No files on this job yet.</p>
             ) : (
               <ul className="mt-2 divide-y divide-zinc-100 rounded-xl border border-zinc-200">
-                {files.map((file, fileIndex) => (
-                  <li key={`${file.name}-${fileIndex}`} className="flex items-center justify-between gap-3 px-3 py-2 text-sm">
-                    <span className="min-w-0 truncate text-zinc-800">
+                {storageFiles.map((file) => (
+                  <li key={file.id} className="flex items-center gap-3 px-3 py-2 text-sm">
+                    <button
+                      type="button"
+                      className="flex h-10 w-10 shrink-0 items-center justify-center overflow-hidden rounded-md border border-zinc-200 bg-zinc-50"
+                      onClick={() => setStoragePreview(file)}
+                      aria-label={`Preview ${file.name}`}
+                    >
+                      {file.previewUrl ? (
+                        // eslint-disable-next-line @next/next/no-img-element
+                        <img src={file.previewUrl} alt="" className="h-full w-full object-cover" />
+                      ) : (
+                        <AdminIcon name="documents" size={18} />
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      className="min-w-0 flex-1 truncate text-left text-zinc-800 hover:text-blue-700"
+                      onClick={() => setStoragePreview(file)}
+                    >
                       {file.name}
-                      <span className="ml-2 text-xs text-zinc-400">{fileSize(file.size)}</span>
-                    </span>
+                      <span className="ml-2 text-xs text-zinc-400">{formatBytes(file.sizeBytes)}</span>
+                    </button>
                     <button
                       type="button"
                       className="text-xs text-zinc-500 hover:text-zinc-900"
-                      onClick={() => {
-                        const next = files.filter((_, index) => index !== fileIndex);
-                        setFiles(next);
-                        void persist({ checks, tasks, agent, files: next }).catch(() => {
-                          setNote("Could not update the file list.");
-                        });
-                      }}
+                      onClick={() => void downloadStorageFile(file)}
                     >
-                      Remove
+                      Download
                     </button>
                   </li>
                 ))}
+                {files
+                  .filter((legacy) => !storageFiles.some((stored) => stored.name === legacy.name))
+                  .map((file, fileIndex) => (
+                    <li
+                      key={`legacy-${file.name}-${fileIndex}`}
+                      className="flex items-center gap-3 px-3 py-2 text-sm text-zinc-600"
+                    >
+                      <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-md border border-zinc-200 bg-zinc-50">
+                        <AdminIcon name="documents" size={18} />
+                      </span>
+                      <span className="min-w-0 flex-1 truncate">
+                        {file.name}
+                        <span className="ml-2 text-xs text-zinc-400">{fileSize(file.size)}</span>
+                      </span>
+                      <span className="text-xs text-zinc-400">Listed only</span>
+                    </li>
+                  ))}
               </ul>
             )}
           </section>
-          <StorageAttachmentPanel entityType="lead" entityId={row.id} title="Stored files" />
-          {note ? <p className="text-sm text-rose-700">{note}</p> : null}
+          {storagePreview ? (
+            <StoragePreviewModal file={storagePreview} onClose={() => setStoragePreview(null)} />
+          ) : null}
+          {note ? (
+            <p className={`text-sm ${note.startsWith("Quote sent") ? "text-zinc-700" : "text-rose-700"}`}>{note}</p>
+          ) : null}
         </div>
       </div>
       {deleteStep ? (

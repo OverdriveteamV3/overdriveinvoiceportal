@@ -419,6 +419,7 @@ async function resolveEntityAccount(actor: StorageActor, entityType: StorageEnti
 }
 
 function allowedMime(account: AccountRow, mime: string): boolean {
+  if (mime === "image/heic" || mime === "image/heif") return true;
   const list = account.allowed_mime_types ?? ROLE_DEFAULTS[account.account_role].mime;
   return list.includes(mime);
 }

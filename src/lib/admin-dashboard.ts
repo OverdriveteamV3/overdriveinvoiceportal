@@ -13,7 +13,13 @@ import {
   getDocumentListRowMeta,
   type DocumentListStatus,
 } from "@/lib/document-list-meta";
-import { isCrmEnabled, platformMoney, wonJobTotals } from "@/lib/crm/db";
+import { readDocumentPaymentHistory } from "@/lib/document-payment-history";
+import {
+  dashboardDepositTotals,
+  dashboardJobPipelineTotals,
+  isCrmEnabled,
+  platformMoney,
+} from "@/lib/crm/db";
 import { readDatabase } from "@/lib/storage/internalDatabase";
 import type { StoredRecord } from "@/lib/storage/dataBins";
 import {
@@ -49,8 +55,12 @@ export type AdminDashboardStats = {
   draftsTotal: number;
   collectedDeposits: number;
   depositCount: number;
-  wonJobs: number;
-  wonTotal: number;
+  productionJobs: number;
+  productionTotal: number;
+  jobOpenCount: number;
+  jobOpenTotal: number;
+  jobFinishedCount: number;
+  jobFinishedTotal: number;
   recentActivity: AdminDashboardActivity[];
 };
 
@@ -86,6 +96,26 @@ function recordPriority(record: StoredRecord): number {
   if (record.binId === "documents" || record.binId === "quotes") return 3;
   if (record.binId === "drafts") return 2;
   return 1;
+}
+
+/** Payments recorded on quote/invoice documents (handoff panel), separate from Wallet CRM rows. */
+function documentPaymentsRecorded(records: StoredRecord[]): { total: number; count: number } {
+  const seen = new Set<string>();
+  let total = 0;
+  let count = 0;
+  for (const record of records) {
+    if (record.binId !== "drafts" && record.binId !== "documents" && record.binId !== "quotes") {
+      continue;
+    }
+    for (const entry of readDocumentPaymentHistory(record)) {
+      const key = `${record.id}:${entry.id}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      total += entry.amount;
+      count += 1;
+    }
+  }
+  return { total, count };
 }
 
 function bestStatesByDocId(
@@ -280,9 +310,7 @@ export async function getAdminDashboardStats(
     (record) => new Date(record.createdAt) >= thirtyDaysAgo
   ).length;
 
-  const deposits = depositsTaken(records);
-  const collectedDeposits = deposits.total;
-  const depositCount = deposits.count;
+  const documentDeposits = depositsTaken(records);
 
   const draftRecords = records.filter((record) => record.binId === "drafts");
   const activeDrafts = draftRecords.length;
@@ -296,10 +324,29 @@ export async function getAdminDashboardStats(
   const crm = isCrmEnabled()
     ? await platformMoney(scope.profileId).catch(() => null)
     : null;
-  const won = isCrmEnabled()
-    ? await wonJobTotals(scope.profileId).catch(() => ({ count: 0, cents: 0 }))
-    : { count: 0, cents: 0 };
+  const jobPipeline = isCrmEnabled()
+    ? await dashboardJobPipelineTotals(scope.profileId).catch(() => ({
+        openWon: { count: 0, cents: 0 },
+        finished: { count: 0, cents: 0 },
+        production: { count: 0, cents: 0 },
+      }))
+    : {
+        openWon: { count: 0, cents: 0 },
+        finished: { count: 0, cents: 0 },
+        production: { count: 0, cents: 0 },
+      };
+  const jobDeposits = isCrmEnabled()
+    ? await dashboardDepositTotals(scope.profileId, records).catch(() => ({
+        totalCents: 0,
+        count: 0,
+      }))
+    : { totalCents: 0, count: 0 };
+
   const dollars = (cents: number) => cents / 100;
+  const collectedDeposits = crm
+    ? dollars(jobDeposits.totalCents)
+    : documentDeposits.total;
+  const depositCount = crm ? jobDeposits.count : documentDeposits.count;
 
   const recentActivity = dedupeActivityRecords(
     records.filter((record) =>
@@ -330,8 +377,12 @@ export async function getAdminDashboardStats(
     draftsTotal,
     collectedDeposits,
     depositCount,
-    wonJobs: won.count,
-    wonTotal: dollars(won.cents),
+    productionJobs: jobPipeline.production.count,
+    productionTotal: dollars(jobPipeline.production.cents),
+    jobOpenCount: jobPipeline.openWon.count,
+    jobOpenTotal: dollars(jobPipeline.openWon.cents),
+    jobFinishedCount: jobPipeline.finished.count,
+    jobFinishedTotal: dollars(jobPipeline.finished.cents),
     recentActivity,
   };
 }

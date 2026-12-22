@@ -6,11 +6,16 @@ import {
   applyPaymentToState,
   markInvoicePaid,
 } from "@/lib/invoice-payments";
+import {
+  appendDocumentPaymentHistory,
+  readDocumentPaymentHistory,
+} from "@/lib/document-payment-history";
 import { calculateDraftTotals, type DraftState } from "@/lib/drafts";
 import { reconstructDraftStateFromBundle } from "@/lib/storage/dbClient";
 import {
   getRecordById,
   getRecordsForDocument,
+  resolvePaymentRecord,
   upsertRecord,
 } from "@/lib/storage/internalDatabase";
 import type { StoredRecord } from "@/lib/storage/dataBins";
@@ -44,9 +49,11 @@ async function resolveStateForRecord(
 async function persistDocumentPayment(
   scope: StorageScope,
   record: StoredRecord,
-  state: DraftState
+  state: DraftState,
+  paymentHistory?: ReturnType<typeof readDocumentPaymentHistory>
 ): Promise<StoredRecord> {
   const totals = calculateDraftTotals(state);
+  const history = paymentHistory ?? readDocumentPaymentHistory(record);
 
   return upsertRecord(scope, {
     id: record.id,
@@ -61,9 +68,11 @@ async function persistDocumentPayment(
       issueDate: state.client.issueDate,
       dueDate: state.client.dueDate,
       taxRate: state.taxRate,
+      discountPercent: state.discountPercent ?? 0,
       deposit: state.deposit ?? 0,
       amountPaid: state.amountPaid ?? 0,
       balanceDue: totals.balanceDue,
+      paymentHistory: history,
     },
   });
 }
@@ -76,7 +85,7 @@ export async function recordDocumentPayment(
   | { record: StoredRecord; state: DraftState; balanceDue: number }
   | { error: string }
 > {
-  const record = await getRecordById(scope, recordId);
+  const record = await resolvePaymentRecord(scope, recordId);
   if (!record) {
     return { error: "Document not found." };
   }
@@ -116,7 +125,15 @@ export async function recordDocumentPayment(
     return { error: "No payment was applied." };
   }
 
-  const updated = await persistDocumentPayment(scope, record, nextState);
+  const appliedAmount = Math.max(0, before.balanceDue - after.balanceDue);
+  const paymentHistory = appendDocumentPaymentHistory(record, {
+    id: `pay-${Date.now()}`,
+    amount: appliedAmount,
+    at: new Date().toISOString(),
+    kind: options.markPaid ? "paid_in_full" : "partial",
+  });
+
+  const updated = await persistDocumentPayment(scope, record, nextState, paymentHistory);
 
   const docId = docIdFromStoredRecord(record);
   if (docId) {

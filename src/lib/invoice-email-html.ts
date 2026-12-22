@@ -286,6 +286,14 @@ export function generateInvoiceEmailHtml(
                       ${stackHasRecurring(state) ? summaryRow("Recurring charges", moneyForEmail(totals.recurringTotal)) : ""}
                       ${summaryRow("Labor", moneyForEmail(totals.laborTotal))}
                       ${summaryRow("Subtotal", moneyForEmail(totals.subtotal))}
+                      ${
+                        totals.discountAmount > 0
+                          ? summaryRow(
+                              `Discount (${totals.discountPercent}%)`,
+                              `−${moneyForEmail(totals.discountAmount)}`
+                            )
+                          : ""
+                      }
                       ${summaryRow(taxLabel, moneyForEmail(totals.taxAmount))}
                       ${summaryRow("Total", moneyForEmail(totals.grandTotal), true)}
                       ${depositRow}

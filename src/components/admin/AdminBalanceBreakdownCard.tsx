@@ -11,10 +11,12 @@ type AdminBalanceBreakdownCardProps = {
   closed: number;
   overdue: number;
   centerLabel?: string;
+  production?: number;
   amounts?: {
     open: number;
     closed: number;
     overdue: number;
+    production?: number;
   };
   footerLabel?: string;
   footerAmount?: number;
@@ -23,7 +25,7 @@ type AdminBalanceBreakdownCardProps = {
   className?: string;
 };
 
-type DonutSegmentKey = "open" | "closed" | "overdue";
+type DonutSegmentKey = "open" | "closed" | "overdue" | "production";
 
 type DonutSegment = {
   key: DonutSegmentKey;
@@ -37,20 +39,25 @@ function BalanceBreakdownDonut({
   open,
   closed,
   overdue,
+  production = 0,
   centerLabel = "Invoices",
   amounts,
   compact = false,
+  showProduction = false,
 }: {
   open: number;
   closed: number;
   overdue: number;
+  production?: number;
   centerLabel?: string;
   amounts?: AdminBalanceBreakdownCardProps["amounts"];
   compact?: boolean;
+  showProduction?: boolean;
 }) {
   const [hoveredKey, setHoveredKey] = useState<DonutSegmentKey | null>(null);
   const openNotOverdue = Math.max(open - overdue, 0);
-  const total = open + closed;
+  const invoiceTotal = open + closed;
+  const total = invoiceTotal + (showProduction ? production : 0);
 
   const segments = (
     [
@@ -75,6 +82,17 @@ function BalanceBreakdownDonut({
         color: "#f43f5e",
         amount: amounts?.overdue,
       },
+      ...(showProduction
+        ? [
+            {
+              key: "production" as const,
+              label: "Production",
+              value: production,
+              color: "#71717a",
+              amount: amounts?.production,
+            },
+          ]
+        : []),
     ] satisfies DonutSegment[]
   ).filter((segment) => segment.value > 0);
 
@@ -120,7 +138,9 @@ function BalanceBreakdownDonut({
               pointerEvents="stroke"
               onMouseEnter={() => setHoveredKey(segment.key)}
               onMouseLeave={() => setHoveredKey(null)}
-              aria-label={`${segment.label}: ${segment.value} invoice${segment.value === 1 ? "" : "s"}${
+              aria-label={`${segment.label}: ${segment.value} job${
+                segment.value === 1 ? "" : "s"
+              }${
                 segment.amount !== undefined
                   ? `, ${formatMoney(segment.amount)}`
                   : ""
@@ -155,6 +175,18 @@ function BalanceBreakdownDonut({
       amount: amounts?.overdue,
       rowClass: "balance-legend-row-overdue",
     },
+    ...(showProduction
+      ? [
+          {
+            key: "production" as const,
+            label: "Production",
+            value: production,
+            color: "#71717a",
+            amount: amounts?.production,
+            rowClass: "balance-legend-row-production",
+          },
+        ]
+      : []),
   ] as const;
 
   const hoveredPct =
@@ -172,7 +204,9 @@ function BalanceBreakdownDonut({
         className="balance-breakdown-chart relative shrink-0"
         style={{ width: size, height: size }}
         role="img"
-        aria-label={`Balance breakdown: ${open} open, ${closed} closed, ${overdue} overdue`}
+        aria-label={`Balance breakdown: ${open} open, ${closed} closed, ${overdue} overdue${
+          showProduction ? `, ${production} in production` : ""
+        }`}
         onMouseLeave={() => setHoveredKey(null)}
       >
         <svg width={size} height={size} viewBox={`0 0 ${size} ${size}`} aria-hidden>
@@ -285,6 +319,7 @@ export default function AdminBalanceBreakdownCard({
   open,
   closed,
   overdue,
+  production,
   centerLabel = "Invoices",
   amounts,
   footerLabel,
@@ -293,10 +328,11 @@ export default function AdminBalanceBreakdownCard({
   surface = "card",
   className = "",
 }: AdminBalanceBreakdownCardProps) {
-  const total = open + closed;
+  const invoiceTotal = open + closed;
+  const showProduction = production !== undefined;
   const resolvedSubtitle =
     subtitle ??
-    `Open vs closed across ${total || "no"} tracked invoice${total === 1 ? "" : "s"}`;
+    `Open vs closed across ${invoiceTotal || "no"} tracked invoice${invoiceTotal === 1 ? "" : "s"}`;
 
   const showFooter =
     footerLabel !== undefined && footerAmount !== undefined;
@@ -341,6 +377,8 @@ export default function AdminBalanceBreakdownCard({
           open={open}
           closed={closed}
           overdue={overdue}
+          production={production ?? 0}
+          showProduction={showProduction}
           centerLabel={centerLabel}
           amounts={amounts}
           compact={compact}

@@ -15,7 +15,8 @@ export function belongsToScope(
   record: StoredRecord,
   scope: StorageScope
 ): boolean {
-  return recordProfileId(record) === scope.profileId;
+  if (!record.profileId) return true;
+  return record.profileId === scope.profileId;
 }
 
 export function scopeRecords(

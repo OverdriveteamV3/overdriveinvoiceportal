@@ -161,3 +161,59 @@ export function statusTabClass(status: DocumentListStatus): string {
       return "admin-client-tab admin-client-tab-open-zero";
   }
 }
+
+export function isDocumentListBin(
+  binId: string
+): binId is "documents" | "quotes" | "drafts" {
+  return binId === "documents" || binId === "quotes" || binId === "drafts";
+}
+
+function listSortOrderValue(record: StoredRecord): number | null {
+  const raw = record.data.listSortOrder;
+  if (typeof raw === "number" && Number.isFinite(raw)) return raw;
+  return null;
+}
+
+/** Manual order first (ascending), then newest `updatedAt` for unset rows. */
+export function sortDocumentBinRecords(records: StoredRecord[]): StoredRecord[] {
+  return [...records].sort((left, right) => {
+    const orderLeft = listSortOrderValue(left);
+    const orderRight = listSortOrderValue(right);
+    if (orderLeft !== null && orderRight !== null) {
+      return orderLeft - orderRight;
+    }
+    if (orderLeft !== null) return -1;
+    if (orderRight !== null) return 1;
+    return (
+      new Date(right.updatedAt).getTime() - new Date(left.updatedAt).getTime()
+    );
+  });
+}
+
+/** Reorder within a filtered subset while preserving positions of hidden rows. */
+export function reorderDocumentBinRecords(
+  allOrdered: StoredRecord[],
+  visibleIds: string[],
+  draggedId: string,
+  targetId: string
+): StoredRecord[] {
+  if (draggedId === targetId) return allOrdered;
+  const visibleSet = new Set(visibleIds);
+  const visibleOrder = allOrdered
+    .filter((record) => visibleSet.has(record.id))
+    .map((record) => record.id);
+  const from = visibleOrder.indexOf(draggedId);
+  const to = visibleOrder.indexOf(targetId);
+  if (from < 0 || to < 0) return allOrdered;
+
+  const nextVisibleOrder = [...visibleOrder];
+  const [moved] = nextVisibleOrder.splice(from, 1);
+  nextVisibleOrder.splice(to, 0, moved);
+
+  const byId = new Map(allOrdered.map((record) => [record.id, record]));
+  let visibleIndex = 0;
+  return allOrdered.map((record) => {
+    if (!visibleSet.has(record.id)) return record;
+    return byId.get(nextVisibleOrder[visibleIndex++]) ?? record;
+  });
+}

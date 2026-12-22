@@ -12,6 +12,7 @@ import type { AdminDashboardActivity, AdminDashboardStats } from "@/lib/admin-da
 import { activityIconName, type AdminIconName } from "@/lib/admin-icons";
 import type { DataBinId } from "@/lib/storage/dataBins";
 import AdminIcon from "@/components/admin/AdminIcons";
+import QuoteDetailValue from "@/components/admin/QuoteDetailValue";
 
 type AdminDashboardPanelProps = {
   stats: AdminDashboardStats;
@@ -152,6 +153,7 @@ type NewSubmission = {
   email: string;
   phone: string;
   website: string;
+  details?: { label: string; value: string }[];
 };
 
 function parseSubmissionBrief(description: string) {
@@ -242,6 +244,7 @@ function SubmissionCard({
   onDecide: (decision: "accept" | "decline", memo: string) => Promise<string | null>;
 }) {
   const brief = parseSubmissionBrief(item.description);
+  const formDetails = item.details ?? [];
   const facts = [
     { label: "Full name", value: (item.formName || "").trim() || "—" },
     { label: "Phone", value: item.phone.trim() || "—" },
@@ -405,7 +408,22 @@ function SubmissionCard({
       ) : null}
       {open && !editing ? (
         <>
-      {facts.length > 0 ? (
+      {formDetails.length > 0 ? (
+        <section className="border-t border-zinc-100 px-4 py-4">
+          <h3 className="text-sm font-semibold text-zinc-900">Job details</h3>
+          <dl className="mt-3 grid gap-x-4 gap-y-3 sm:grid-cols-2">
+            {formDetails.map((detail) => (
+              <div key={detail.label} className={detail.value.includes("\n") ? "sm:col-span-2" : undefined}>
+                <dt className="text-[10px] font-semibold uppercase tracking-wide text-zinc-400">{detail.label}</dt>
+                <dd className="mt-0.5 text-sm text-zinc-900">
+                  <QuoteDetailValue label={detail.label} value={detail.value} />
+                </dd>
+              </div>
+            ))}
+          </dl>
+        </section>
+      ) : null}
+      {formDetails.length === 0 && facts.length > 0 ? (
         <ul className="grid grid-cols-2 gap-px border-t border-zinc-100 bg-zinc-100 sm:grid-cols-4">
           {facts.map((fact) => (
             <li key={fact.label} className="bg-zinc-50 px-4 py-3">
@@ -415,7 +433,7 @@ function SubmissionCard({
           ))}
         </ul>
       ) : null}
-      {contacts.length > 0 ? (
+      {formDetails.length === 0 && contacts.length > 0 ? (
         <dl className="grid gap-3 border-t border-zinc-100 px-4 py-4 sm:grid-cols-3">
           {contacts.map((fact) => (
             <div key={fact.label} className="min-w-0">
@@ -425,7 +443,7 @@ function SubmissionCard({
           ))}
         </dl>
       ) : null}
-      {brief.goals || brief.launch || brief.details ? (
+      {formDetails.length === 0 && (brief.goals || brief.launch || brief.details) ? (
         <div className="space-y-3 border-t border-zinc-100 bg-zinc-50 p-4">
           {brief.launch ? (
             <div className="flex items-center justify-between gap-4 rounded-lg border border-blue-100 bg-white px-4 py-3">
@@ -813,7 +831,8 @@ export default function AdminDashboardPanel({
   onClientSaved,
   onSelectBin,
 }: AdminDashboardPanelProps) {
-  const invoiceTotal = stats.openInvoices + stats.closedInvoices;
+  const jobTotal =
+    stats.jobOpenCount + stats.jobFinishedCount + stats.productionJobs;
   const [clientModalOpen, setClientModalOpen] = useState(false);
   const searchParams = useSearchParams();
   const requestedId = searchParams.get("submission");
@@ -988,28 +1007,28 @@ export default function AdminDashboardPanel({
           accent="amber"
           icon="folder-open"
           label="Open"
-          value={String(stats.openInvoices)}
-          detail={formatMoney(stats.openBalance)}
-          href="/admin?view=documents&from=dashboard"
-          barValue={stats.openInvoices}
-          barMax={Math.max(invoiceTotal, 1)}
+          value={formatMoney(stats.jobOpenTotal)}
+          detail={`${stats.jobOpenCount} ${stats.jobOpenCount === 1 ? "job" : "jobs"}`}
+          href="/admin?view=pipeline&from=dashboard"
+          barValue={stats.jobOpenCount}
+          barMax={Math.max(jobTotal, 1)}
         />
         <MetricCard
           accent="emerald"
           icon="check-circle"
           label="Closed"
-          value={String(stats.closedInvoices)}
-          detail={formatMoney(stats.closedBalance)}
-          href="/admin?view=documents&from=dashboard"
-          barValue={stats.closedInvoices}
-          barMax={invoiceTotal}
+          value={formatMoney(stats.jobFinishedTotal)}
+          detail={`${stats.jobFinishedCount} finished`}
+          href="/admin?view=projects&from=dashboard"
+          barValue={stats.jobFinishedCount}
+          barMax={Math.max(jobTotal, 1)}
         />
         <MetricCard
           accent="rose"
           icon="clock"
           label="Overdue"
-          value={String(stats.overdueInvoices)}
-          detail="Past due w/ balance"
+          value={formatMoney(stats.overdueBalance)}
+          detail={`${stats.overdueInvoices} ${stats.overdueInvoices === 1 ? "invoice" : "invoices"}`}
           href="/admin?view=documents&from=dashboard"
           barValue={stats.overdueInvoices}
           barMax={Math.max(stats.openInvoices, 1)}
@@ -1018,8 +1037,8 @@ export default function AdminDashboardPanel({
           accent="blue"
           icon="quotes"
           label="Quotes"
-          value={String(stats.totalQuotes)}
-          detail={formatMoney(stats.quotePipeline)}
+          value={formatMoney(stats.quotePipeline)}
+          detail={`${stats.totalQuotes} ${stats.totalQuotes === 1 ? "quote" : "quotes"}`}
           href="/admin?view=quotes&from=dashboard"
           barValue={stats.totalQuotes}
           barMax={Math.max(stats.totalQuotes, stats.totalInvoices, 1)}
@@ -1029,37 +1048,40 @@ export default function AdminDashboardPanel({
           icon="credit-card"
           label="Deposits"
           value={formatMoney(stats.collectedDeposits)}
-          detail={`${stats.depositCount} taken`}
+          detail={`${stats.depositCount} ${stats.depositCount === 1 ? "payment" : "payments"}`}
           href="/admin?view=wallet&from=dashboard"
           barValue={stats.depositCount}
           barMax={Math.max(stats.depositCount, 1)}
         />
         <MetricCard
           accent="zinc"
-          icon="drafts"
-          label="Drafts"
-          value={formatMoney(stats.draftsTotal)}
-          detail={`${stats.activeDrafts} ${stats.activeDrafts === 1 ? "draft" : "drafts"}`}
-          href="/admin?view=drafts&from=dashboard"
-          barValue={stats.activeDrafts}
-          barMax={Math.max(stats.activeDrafts, 1)}
+          icon="folder-open"
+          label="Production"
+          value={formatMoney(stats.productionTotal)}
+          detail={`${stats.productionJobs} in production`}
+          href="/admin?view=projects&from=dashboard"
+          barValue={stats.productionJobs}
+          barMax={Math.max(stats.productionJobs, 1)}
         />
       </section>
 
       <section className="grid gap-6 lg:grid-cols-[1.1fr_0.9fr]">
         <AdminBalanceBreakdownCard
           title="Dashboard balances"
-          subtitle={`Invoice status across ${invoiceTotal || "no"} tracked invoice${invoiceTotal === 1 ? "" : "s"}`}
-          open={stats.openInvoices}
-          closed={stats.closedInvoices}
-          overdue={stats.overdueInvoices}
+          subtitle={`Won, production, and finished jobs (${jobTotal || "none"} tracked)`}
+          centerLabel="Jobs"
+          open={stats.jobOpenCount}
+          closed={stats.jobFinishedCount}
+          overdue={0}
+          production={stats.productionJobs}
           amounts={{
-            open: stats.openBalance,
-            closed: stats.closedBalance,
-            overdue: stats.overdueBalance,
+            open: stats.jobOpenTotal,
+            closed: stats.jobFinishedTotal,
+            overdue: 0,
+            production: stats.productionTotal,
           }}
-          footerLabel="Total open invoices"
-          footerAmount={stats.openBalance}
+          footerLabel="Total job pipeline"
+          footerAmount={stats.jobOpenTotal + stats.productionTotal + stats.jobFinishedTotal}
         />
 
         <article className="rounded-xl border border-zinc-200 bg-white p-5 shadow-sm">

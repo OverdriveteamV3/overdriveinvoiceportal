@@ -1,4 +1,12 @@
+import nodemailer from "nodemailer";
 import { MASTER_PROFILE_ID } from "@/lib/admin-auth-constants";
+import {
+  buildSmtpConfig,
+  HOSTINGER_SMTP_DEFAULTS,
+  OVERDRIVE_CLIENT_SEND_EMAIL,
+  prefersGmailClientOutbound,
+  type SmtpMailboxConfig,
+} from "@/lib/overdrive-email";
 import { getStorageBackend } from "@/lib/storage/databaseStore";
 import { deleteRecord, getRecordById, upsertRecord } from "@/lib/storage/internalDatabase";
 import {
@@ -112,38 +120,74 @@ async function writeStored(next: StoredIntegrations): Promise<void> {
   );
 }
 
-export async function resolveSmtpConfig(): Promise<{
-  host: string;
-  port: number;
-  secure: boolean;
-  user: string;
-  pass: string;
-} | null> {
-  const stored = await readStored();
-  if (stored.email?.cleared) return null;
-  if (stored.email?.host && stored.email.user && stored.email.pass) {
-    return {
-      host: stored.email.host,
-      port: Number(stored.email.port || 587),
-      secure: stored.email.secure,
-      user: stored.email.user,
-      pass: stored.email.pass,
-    };
+export async function verifySmtpMailbox(config: SmtpMailboxConfig): Promise<void> {
+  const transporter = nodemailer.createTransport({
+    host: config.host,
+    port: config.port,
+    secure: config.secure,
+    auth: { user: config.user, pass: config.pass },
+    tls: { minVersion: "TLSv1.2" },
+    requireTLS: !config.secure,
+  });
+  try {
+    await transporter.verify();
+  } catch (error) {
+    const raw = error instanceof Error ? error.message : "SMTP verification failed.";
+    throw new Error(
+      raw.includes("535") || /auth/i.test(raw)
+        ? `Could not sign in to ${config.user} on ${config.host}. Use a Google App Password for ${OVERDRIVE_CLIENT_SEND_EMAIL}.`
+        : raw
+    );
   }
-  const host = process.env.SMTP_HOST?.trim() ?? "";
-  const user = process.env.SMTP_USER?.trim() ?? "";
-  const pass = process.env.SMTP_PASS?.trim() ?? "";
-  if (!host || !user || !pass) return null;
-  return {
-    host,
-    port: Number(process.env.SMTP_PORT || 587),
-    secure: process.env.SMTP_SECURE === "true",
-    user,
-    pass,
-  };
+}
+
+function smtpConfigsFromEnv(): SmtpMailboxConfig | null {
+  const envPass = process.env.SMTP_PASS?.trim() ?? "";
+  if (!envPass) return null;
+  return buildSmtpConfig({
+    host: process.env.SMTP_HOST,
+    port: process.env.SMTP_PORT,
+    secure: process.env.SMTP_SECURE,
+    user: process.env.SMTP_USER,
+    pass: envPass,
+  });
+}
+
+async function smtpConfigFromIntegrations(): Promise<SmtpMailboxConfig | null> {
+  const stored = await readStored();
+  if (stored.email?.cleared || !stored.email?.pass) return null;
+  return buildSmtpConfig({
+    host: stored.email.host,
+    port: stored.email.port,
+    secure: stored.email.secure,
+    user: stored.email.user,
+    pass: stored.email.pass,
+  });
+}
+
+function sameSmtpConfig(a: SmtpMailboxConfig, b: SmtpMailboxConfig): boolean {
+  return a.host === b.host && a.user === b.user && a.pass === b.pass && a.port === b.port;
+}
+
+/** Hostinger / env first, then saved Integrations password if different. */
+export async function listSmtpMailboxCandidates(): Promise<SmtpMailboxConfig[]> {
+  const out: SmtpMailboxConfig[] = [];
+  const fromEnv = smtpConfigsFromEnv();
+  if (fromEnv) out.push(fromEnv);
+  const fromIntegrations = await smtpConfigFromIntegrations();
+  if (fromIntegrations && !out.some((row) => sameSmtpConfig(row, fromIntegrations))) {
+    out.push(fromIntegrations);
+  }
+  return out;
+}
+
+export async function resolveSmtpConfig(): Promise<SmtpMailboxConfig | null> {
+  const candidates = await listSmtpMailboxCandidates();
+  return candidates[0] ?? null;
 }
 
 export async function resendEmailAllowed(): Promise<boolean> {
+  if (prefersGmailClientOutbound()) return false;
   const stored = await readStored();
   if (stored.email?.cleared) return false;
   if (stored.email?.host) return false;
@@ -160,15 +204,24 @@ export async function resolveStripeSecret(): Promise<string | null> {
 export async function getIntegrationPublicView(): Promise<IntegrationPublicView> {
   const stored = await readStored();
   const smtp = await resolveSmtpConfig();
+  const smtpCandidates = await listSmtpMailboxCandidates();
   const resend = await resendEmailAllowed();
+  const gmailOutbound = prefersGmailClientOutbound();
+  const emailSendReady = smtpCandidates.length > 0 || (!gmailOutbound && resend);
   const stripeKey = await resolveStripeSecret();
   const backend = getStorageBackend();
   const storageCleared = Boolean(stored.storage?.cleared);
 
   const emailCleared = Boolean(stored.email?.cleared);
-  const emailHost = emailCleared ? "" : stored.email?.host || process.env.SMTP_HOST?.trim() || "";
-  const emailUser = emailCleared ? "" : stored.email?.user || process.env.SMTP_USER?.trim() || "";
-  const emailPort = emailCleared ? "" : stored.email?.port || process.env.SMTP_PORT?.trim() || "";
+  const emailHost = emailCleared
+    ? ""
+    : stored.email?.host || process.env.SMTP_HOST?.trim() || HOSTINGER_SMTP_DEFAULTS.host;
+  const emailUser = emailCleared
+    ? ""
+    : stored.email?.user || process.env.SMTP_USER?.trim() || OVERDRIVE_CLIENT_SEND_EMAIL;
+  const emailPort = emailCleared
+    ? ""
+    : stored.email?.port || process.env.SMTP_PORT?.trim() || String(HOSTINGER_SMTP_DEFAULTS.port);
   const emailSecure = emailCleared
     ? false
     : stored.email
@@ -185,14 +238,22 @@ export async function getIntegrationPublicView(): Promise<IntegrationPublicView>
       label: storageCleared ? "Not set up" : getStorageBackendLabel(backend),
     },
     email: {
-      connected: Boolean(smtp) || resend,
+      connected: emailSendReady,
       cleared: emailCleared,
       host: emailHost,
       port: emailPort,
       secure: emailSecure,
       user: emailUser,
-      hasPassword: Boolean(smtp),
-      provider: emailCleared ? "" : smtp ? "SMTP" : resend ? "Resend" : "",
+      hasPassword: smtpCandidates.length > 0,
+      provider: emailCleared
+        ? ""
+        : smtpCandidates.length > 0
+          ? "SMTP"
+          : resend && !gmailOutbound
+            ? "Resend"
+            : gmailOutbound
+              ? "Gmail (needs App Password)"
+              : "",
     },
     stripe: {
       connected: Boolean(stripeKey),
@@ -210,21 +271,35 @@ export async function saveIntegrationService(
   if (service === "storage") return;
 
   if (service === "email") {
-    const host = text(input.host);
-    const user = text(input.user);
     const pass =
       text(input.pass) ||
       (stored.email?.cleared ? "" : stored.email?.pass || process.env.SMTP_PASS?.trim() || "");
-    if (!host || !user || !pass) {
-      throw new Error("Host, username, and password are required.");
+    if (!pass) {
+      throw new Error(
+        `Enter the Google App Password for ${OVERDRIVE_CLIENT_SEND_EMAIL}.`
+      );
     }
+    const secureRaw = String(input.secure ?? "").toLowerCase();
+    const config = buildSmtpConfig({
+      host: text(input.host),
+      port: text(input.port),
+      secure:
+        secureRaw === "false" || input.secure === false
+          ? false
+          : secureRaw === "true" || input.secure === true
+            ? true
+            : undefined,
+      user: text(input.user),
+      pass,
+    });
+    await verifySmtpMailbox(config);
     stored.email = {
       cleared: false,
-      host,
-      port: text(input.port) || "465",
-      secure: input.secure !== false && String(input.secure) !== "false",
-      user,
-      pass,
+      host: config.host,
+      port: String(config.port),
+      secure: config.secure,
+      user: config.user,
+      pass: config.pass,
     };
   }
 

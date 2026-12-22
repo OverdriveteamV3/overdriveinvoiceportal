@@ -1,10 +1,30 @@
 import { NextResponse } from "next/server";
-import { addCost, saveBudget, updateOnboardingItem, updateOnboardingNotes, updateProject } from "@/lib/crm/db";
+import {
+  addCost,
+  deleteProject,
+  getProjectJobHistory,
+  saveBudget,
+  updateOnboardingItem,
+  updateOnboardingNotes,
+  updateProject,
+  updateProjectProductionChecks,
+} from "@/lib/crm/db";
 import { crmError, requireCrmAdmin } from "@/lib/crm/http";
 import { dollarsToCents } from "@/lib/crm/money";
 import { isProjectStage } from "@/lib/crm/stages";
 
 type Params = { params: Promise<{ id: string }> };
+
+export async function GET(_request: Request, { params }: Params) {
+  const profile = await requireCrmAdmin();
+  if (profile instanceof NextResponse) return profile;
+  const { id } = await params;
+  try {
+    return NextResponse.json({ history: await getProjectJobHistory(profile.profileId, id) });
+  } catch (error) {
+    return crmError(error);
+  }
+}
 
 export async function POST(request: Request, { params }: Params) {
   const profile = await requireCrmAdmin();
@@ -55,6 +75,24 @@ export async function POST(request: Request, { params }: Params) {
         amountCents,
         note: body.note,
       });
+    } else if (body.action === "update") {
+      await updateProject({
+        profileId: profile.profileId,
+        projectId: id,
+        name: body.name != null ? String(body.name) : undefined,
+        nextAction: body.nextAction != null ? String(body.nextAction) : undefined,
+        blocker: body.blocker != null ? String(body.blocker) : undefined,
+      });
+    } else if (body.action === "productionChecks") {
+      const raw = body.checks;
+      const checks = Array.isArray(raw) ? raw.map((item) => String(item)) : [];
+      await updateProjectProductionChecks({
+        profileId: profile.profileId,
+        projectId: id,
+        checks,
+      });
+    } else if (body.action === "delete") {
+      await deleteProject(profile.profileId, id);
     } else {
       return NextResponse.json({ error: "Unknown action." }, { status: 400 });
     }

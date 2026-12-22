@@ -15,7 +15,11 @@ import {
 } from "@/lib/client-balances";
 import { isLineItemBinCatalogRecord } from "@/lib/catalog-line-items";
 import { isDirectoryClientRecord } from "@/lib/catalog-clients";
-import { opportunityIdFromRecord } from "@/lib/document-list-meta";
+import {
+  isDocumentListBin,
+  opportunityIdFromRecord,
+  sortDocumentBinRecords,
+} from "@/lib/document-list-meta";
 import {
   belongsToScope,
   recordProfileId,
@@ -109,17 +113,21 @@ export async function getRecordsByBin(
   binId: DataBinId
 ): Promise<StoredRecord[]> {
   const db = await readDatabase();
-  return filterBinRecords(scopedRecords(db, scope), binId)
-    .filter(
-      (record) =>
-        record.data.kind !== "account-phone" &&
-        record.data.kind !== "account-socials" &&
-        record.data.kind !== "integration-settings" &&
-        record.data.kind !== "network-chat" &&
-        record.data.kind !== "site-security" &&
-        record.data.kind !== "pipeline-presets"
-    )
-    .sort(
+  const filtered = filterBinRecords(scopedRecords(db, scope), binId).filter(
+    (record) =>
+      record.data.kind !== "account-phone" &&
+      record.data.kind !== "account-socials" &&
+      record.data.kind !== "integration-settings" &&
+      record.data.kind !== "network-chat" &&
+      record.data.kind !== "site-security" &&
+      record.data.kind !== "pipeline-presets"
+  );
+
+  if (isDocumentListBin(binId)) {
+    return sortDocumentBinRecords(filtered);
+  }
+
+  return filtered.sort(
     (a, b) =>
       new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime()
   );
@@ -133,6 +141,77 @@ export async function getRecordById(
   const record = db.records.find((entry) => entry.id === id) ?? null;
   if (!record || !belongsToScope(record, scope)) return null;
   return record;
+}
+
+const OPPORTUNITY_UUID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function recordMatchesOpportunity(record: StoredRecord, opportunityId: string): boolean {
+  if (record.id === `quote-${opportunityId}` || record.id === `doc-${opportunityId}`) {
+    return true;
+  }
+  if (String(record.data.opportunityId ?? "") === opportunityId) return true;
+  if (String(record.data.draftId ?? "") === opportunityId) return true;
+  return record.id.endsWith(opportunityId);
+}
+
+function paymentEligibleBin(binId: StoredRecord["binId"]): boolean {
+  return binId === "documents" || binId === "quotes" || binId === "drafts";
+}
+
+function paymentRecordRank(record: StoredRecord): number {
+  if (record.binId === "documents") return 3;
+  if (record.binId === "quotes") return 2;
+  if (record.binId === "drafts") return 1;
+  return 0;
+}
+
+/** Resolve the storage row payments should apply to (job quotes/invoices use several id patterns). */
+export async function resolvePaymentRecord(
+  scope: StorageScope,
+  recordId: string
+): Promise<StoredRecord | null> {
+  const trimmed = recordId.trim();
+  if (!trimmed) return null;
+
+  const direct = await getRecordById(scope, trimmed);
+  if (direct && paymentEligibleBin(direct.binId)) return direct;
+
+  const tryIds = new Set<string>([trimmed]);
+  if (OPPORTUNITY_UUID_RE.test(trimmed)) {
+    tryIds.add(`quote-${trimmed}`);
+    tryIds.add(`doc-${trimmed}`);
+    tryIds.add(`draft-${trimmed}`);
+  }
+  const prefixed = trimmed.match(/^(?:quote|doc|draft)-(.+)$/);
+  if (prefixed?.[1]) tryIds.add(prefixed[1]);
+
+  for (const id of tryIds) {
+    const candidate = await getRecordById(scope, id);
+    if (candidate && paymentEligibleBin(candidate.binId)) return candidate;
+  }
+
+  const opportunityId = OPPORTUNITY_UUID_RE.test(trimmed)
+    ? trimmed
+    : prefixed?.[1] && OPPORTUNITY_UUID_RE.test(prefixed[1])
+      ? prefixed[1]
+      : "";
+
+  if (!opportunityId) return null;
+
+  const db = await readDatabase();
+  const linked = scopedRecords(db, scope)
+    .filter(
+      (record) =>
+        paymentEligibleBin(record.binId) && recordMatchesOpportunity(record, opportunityId)
+    )
+    .sort((left, right) => {
+      const rank = paymentRecordRank(right) - paymentRecordRank(left);
+      if (rank !== 0) return rank;
+      return new Date(right.updatedAt).getTime() - new Date(left.updatedAt).getTime();
+    });
+
+  return linked[0] ?? null;
 }
 
 export async function upsertRecord(
@@ -573,6 +652,38 @@ export async function bulkUpsertRecords(
   db.lastSyncedAt = now;
   await writeDatabase(db);
   return { upserted };
+}
+
+export async function updateBinListOrder(
+  scope: StorageScope,
+  binId: DataBinId,
+  orderedIds: string[]
+): Promise<void> {
+  if (!isDocumentListBin(binId)) {
+    throw new Error("List order is only supported for document bins.");
+  }
+
+  const ids = orderedIds.filter((id) => typeof id === "string" && id.trim());
+  if (ids.length === 0) return;
+
+  const orderById = new Map(ids.map((id, index) => [id, index]));
+  const db = await readDatabase();
+  const now = new Date().toISOString();
+  let changed = false;
+
+  for (const record of db.records) {
+    if (record.binId !== binId || !belongsToScope(record, scope)) continue;
+    const nextOrder = orderById.get(record.id);
+    if (nextOrder === undefined) continue;
+    if (record.data.listSortOrder === nextOrder) continue;
+    record.data = { ...record.data, listSortOrder: nextOrder };
+    record.updatedAt = now;
+    changed = true;
+  }
+
+  if (changed) {
+    await writeDatabase(db);
+  }
 }
 
 export async function getDatabaseStats(scope: StorageScope) {

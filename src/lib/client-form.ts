@@ -88,6 +88,14 @@ export function displayBudget(value: string): string {
   return /^\d+(\.\d{0,2})?$/.test(numeric) ? formatBudget(trimmed) : trimmed;
 }
 
+export function externalReferenceHref(value: string): string {
+  const text = value.trim();
+  if (!text) return "";
+  if (/^https?:\/\//i.test(text)) return text;
+  if (/^[\w.-]+\.[a-z]{2,}(?:[/?#][^\s]*)?$/i.test(text)) return `https://${text}`;
+  return "";
+}
+
 export function formatPhoneNumber(value: string): string {
   let digits = value.replace(/\D/g, "");
   if (digits.length === 11 && digits.startsWith("1")) {
