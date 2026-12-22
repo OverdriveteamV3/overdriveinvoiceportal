@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { claimNotification, crmClient } from "@/lib/crm/db";
 import { portalEmailAllowed } from "@/lib/crm/portal-account";
 import { sendPlainEmail } from "@/lib/invoice-email-server";
+import { listPlatformSites, platformConfigured } from "@/lib/platform/client";
 
 function authorized(request: Request) {
   const secret = process.env.CRON_SECRET?.trim();
@@ -183,5 +184,79 @@ export async function GET(request: Request) {
     }
   }
 
-  return NextResponse.json({ sent, sms: "off" });
+  const platform = await remindPlatformSites();
+  sent += platform.sent;
+
+  return NextResponse.json({ sent, sms: "off", platform });
+}
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+function formatCents(cents: number, currency: string) {
+  return new Intl.NumberFormat("en-US", { style: "currency", currency: currency.toUpperCase() }).format(cents / 100);
+}
+
+/** Renewal notices (3 days ahead) and weekly past-due notices for client sites on the Overdrive platform. */
+async function remindPlatformSites() {
+  const result = { sent: 0, renewalsDue: 0, pastDue: [] as string[], error: undefined as string | undefined };
+  if (!platformConfigured()) return result;
+
+  let rows: Awaited<ReturnType<typeof listPlatformSites>>;
+  try {
+    rows = await listPlatformSites();
+  } catch (error) {
+    console.error(error);
+    result.error = error instanceof Error ? error.message : "Platform API unavailable";
+    return result;
+  }
+
+  const now = Date.now();
+  const week = Math.floor(now / (7 * DAY_MS));
+  for (const { site, subscription, billing } of rows) {
+    if (!subscription) continue;
+    if (billing === "past_due") result.pastDue.push(site.siteId);
+    const email = site.ownerEmail?.trim();
+    if (!email || !(await portalEmailAllowed(email, "invoice"))) continue;
+
+    const amount = formatCents(subscription.amountCents, subscription.currency);
+    const end = subscription.currentPeriodEnd ? Date.parse(subscription.currentPeriodEnd) : Number.NaN;
+    const renewing =
+      ["active", "trialing"].includes(subscription.status) &&
+      !subscription.cancelAtPeriodEnd &&
+      end > now &&
+      end - now <= 3 * DAY_MS;
+
+    let kind: string | null = null;
+    let key = "";
+    let subject = "";
+    let text = "";
+    if (renewing && subscription.currentPeriodEnd) {
+      result.renewalsDue += 1;
+      const date = new Date(end).toLocaleDateString("en-US", { month: "long", day: "numeric" });
+      kind = "site-renewal-due";
+      key = `${site.siteId}:${subscription.currentPeriodEnd.slice(0, 10)}`;
+      subject = `Your ${site.name} website plan renews ${date}`;
+      text =
+        subscription.billing === "stripe"
+          ? `Hi ${site.ownerName || "there"},\n\nYour ${subscription.plan || "website"} plan for ${site.name} renews on ${date}. The card on file will be charged ${amount}.\n\nReply to this email if anything has changed.\n\nOver Drive`
+          : `Hi ${site.ownerName || "there"},\n\nYour ${subscription.plan || "website"} plan for ${site.name} (${amount}) is due on ${date}. Reply to this email to arrange payment.\n\nOver Drive`;
+    } else if (billing === "past_due") {
+      kind = "site-past-due";
+      key = `${site.siteId}:${week}`;
+      subject = `Payment needed for the ${site.name} website`;
+      text = `Hi ${site.ownerName || "there"},\n\nWe could not collect the ${amount} payment for your ${site.name} website plan. Reply to this email and we will send a new payment link so the site stays online.\n\nOver Drive`;
+    }
+    if (!kind) continue;
+
+    const claimed = await claimNotification(kind, key);
+    if (!claimed) continue;
+    try {
+      await sendPlainEmail({ to: email, subject, text });
+      result.sent += 1;
+    } catch (error) {
+      await crmClient().from("notification_sends").delete().eq("kind", kind).eq("entity_key", key);
+      console.error(error);
+    }
+  }
+  return result;
 }

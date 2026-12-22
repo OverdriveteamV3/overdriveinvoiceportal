@@ -64,9 +64,6 @@ export default async function PortalSettingsPage({
               avatarUrl={account.avatarUrl}
               className="od-portal-account"
             />
-            <Link href="/" className="od-portal-home">
-              {es ? "Volver al sitio" : "Back to website"}
-            </Link>
           </div>
         </aside>
 

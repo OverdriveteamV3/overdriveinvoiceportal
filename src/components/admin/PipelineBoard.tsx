@@ -2748,6 +2748,50 @@ function fileSize(bytes: number) {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
+function LeadDomains({ intake }: { intake: PipelineLead["intake"] }) {
+  if (!intake) return null;
+  const owned = intake.ownsDomain === "yes" ? String(intake.domain ?? "").trim() : "";
+  const preferred = Array.isArray(intake.preferredDomains)
+    ? intake.preferredDomains.map((name) => String(name ?? "").trim()).filter(Boolean)
+    : [];
+  const checks = Array.isArray(intake.domainChecks)
+    ? (intake.domainChecks as Array<{ domain?: unknown; status?: unknown; priceUsd?: unknown }>).filter(
+        (check) => typeof check?.domain === "string",
+      )
+    : [];
+  if (!owned && !preferred.length && !checks.length) return null;
+  return (
+    <div className="sm:col-span-2">
+      <dt className="text-[10px] font-semibold uppercase tracking-wide text-zinc-400">Domain</dt>
+      <dd className="mt-1 space-y-1.5 text-sm text-zinc-900">
+        {owned ? <p>Owns {owned}</p> : null}
+        {preferred.length ? <p>Preferred: {preferred.join(", ")}</p> : null}
+        {checks.length ? (
+          <div className="flex flex-wrap gap-1.5">
+            {checks.map((check) => {
+              const status = String(check.status);
+              const tone =
+                status === "available"
+                  ? "bg-emerald-50 text-emerald-800"
+                  : status === "unavailable"
+                    ? "bg-rose-50 text-rose-700"
+                    : "bg-zinc-100 text-zinc-600";
+              const label = status === "available" ? "available" : status === "unavailable" ? "taken" : "unconfirmed";
+              const price = status === "available" && typeof check.priceUsd === "number" ? ` · $${check.priceUsd}/yr` : "";
+              return (
+                <span key={String(check.domain)} className={`rounded-full px-2 py-0.5 text-xs font-medium ${tone}`}>
+                  {String(check.domain)} {label}
+                  {price}
+                </span>
+              );
+            })}
+          </div>
+        ) : null}
+      </dd>
+    </div>
+  );
+}
+
 function LeadOverlay({
   row,
   columnId,
@@ -3280,6 +3324,7 @@ function LeadOverlay({
                   <dt className="text-[10px] font-semibold uppercase tracking-wide text-zinc-400">Description</dt>
                   <dd className="text-sm text-zinc-900">{row.description?.trim() || "—"}</dd>
                 </div>
+                <LeadDomains intake={row.intake} />
               </dl>
             )}
           </section>

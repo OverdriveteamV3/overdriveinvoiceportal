@@ -18,6 +18,8 @@ import AdminSidebar from "@/components/admin/AdminSidebar";
 import AdminCrmPanel from "@/components/admin/AdminCrmPanel";
 import StorageCloudPage from "@/components/storage/StorageCloudPage";
 import AdminTeamPanel from "@/components/admin/AdminTeamPanel";
+import AdminSitesPanel from "@/components/admin/AdminSitesPanel";
+import AdminLiveProjectsPanel from "@/components/admin/live-projects/AdminLiveProjectsPanel";
 import {
   adminReturnHref,
   adminReturnLabel,
@@ -101,6 +103,7 @@ export default function AdminDataBinsPanel({
   const returnFrom = parseAdminReturnFrom(searchParams.get("from"));
   const [bins, setBins] = useState<BinSummary[]>(initialBins);
   const [activeView, setActiveView] = useState<AdminView>(initialView);
+  const liveProjectOpen = activeView === "liveProjects" && Boolean(searchParams.get("project"));
   const [records, setRecords] = useState<StoredRecord[]>(initialRecords);
   const [loading, setLoading] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
@@ -301,6 +304,34 @@ export default function AdminDataBinsPanel({
     router.replace(adminViewPath(next));
   };
 
+  const handleSelectSites = () => {
+    const origin: AdminReturnFrom | null =
+      activeView === "sites"
+        ? returnFrom
+        : activeView === "home"
+          ? "dashboard"
+          : activeView;
+    setActiveView("sites");
+    setExpandedId(null);
+    setSelectedDocument(null);
+    setMessage(null);
+    router.replace(adminViewPath("sites", origin));
+  };
+
+  const handleSelectLiveProjects = () => {
+    const origin: AdminReturnFrom | null =
+      activeView === "liveProjects"
+        ? returnFrom
+        : activeView === "home"
+          ? "dashboard"
+          : activeView;
+    setActiveView("liveProjects");
+    setExpandedId(null);
+    setSelectedDocument(null);
+    setMessage(null);
+    router.replace(adminViewPath("liveProjects", origin));
+  };
+
   const handleSelectTeam = () => {
     const origin: AdminReturnFrom | null =
       activeView === "team"
@@ -330,6 +361,10 @@ export default function AdminDataBinsPanel({
   };
 
   const handleBackNavigation = () => {
+    if (liveProjectOpen) {
+      window.history.pushState(null, "", adminViewPath("liveProjects", returnFrom));
+      return;
+    }
     if (returnFrom) {
       router.push(adminReturnHref(returnFrom));
       return;
@@ -417,6 +452,10 @@ export default function AdminDataBinsPanel({
       </span>
     ) : activeView === "team" ? (
       "Team"
+    ) : activeView === "sites" ? (
+      "Client Sites"
+    ) : activeView === "liveProjects" ? (
+      "Live Projects"
     ) : activeView === "storage" || activeView === "storageCloud" ? (
       "Storage Cloud"
     ) : (
@@ -430,7 +469,7 @@ export default function AdminDataBinsPanel({
         ? "Email, payments, and cloud storage"
         : isDataBinView(activeView)
           ? DATA_BINS[activeView].description
-          : activeView === "team"
+          : activeView === "team" || activeView === "sites" || activeView === "liveProjects"
             ? ""
             : activeView === "storage" || activeView === "storageCloud"
               ? "Manage, monitor and control storage across the Overdrive IO platform."
@@ -460,6 +499,8 @@ export default function AdminDataBinsPanel({
           onSelectIntegrations: handleSelectIntegrationsFromSidebar,
           onSelectCrm: handleSelectCrm,
           onSelectTeam: handleSelectTeam,
+          onSelectSites: handleSelectSites,
+          onSelectLiveProjects: handleSelectLiveProjects,
           onSelectStorage: () => handleSelectStorage(true),
         }}
       />
@@ -473,6 +514,8 @@ export default function AdminDataBinsPanel({
           onSelectIntegrations={handleSelectIntegrationsFromSidebar}
           onSelectCrm={handleSelectCrm}
           onSelectTeam={handleSelectTeam}
+          onSelectSites={handleSelectSites}
+          onSelectLiveProjects={handleSelectLiveProjects}
           onSelectStorage={() => handleSelectStorage(true)}
         />
 
@@ -480,14 +523,18 @@ export default function AdminDataBinsPanel({
           {showPanelHeader && (
             <div className="flex items-start justify-between gap-4 border-b border-zinc-100 px-6 py-4">
               <div className="min-w-0">
-                {returnFrom || activeView === "pipeline" ? (
+                {liveProjectOpen || (activeView !== "liveProjects" && (returnFrom || activeView === "pipeline")) ? (
                   <button
                     type="button"
                     onClick={handleBackNavigation}
                     className="admin-back-button mb-2"
                   >
                     <AdminIcon name="chevron-left" size={14} />
-                    {returnFrom ? `Back to ${adminReturnLabel(returnFrom)}` : "Back"}
+                    {liveProjectOpen
+                      ? "Back to Live Projects"
+                      : returnFrom
+                        ? `Back to ${adminReturnLabel(returnFrom)}`
+                        : "Back"}
                   </button>
                 ) : null}
                 <h2 className="text-base font-semibold text-zinc-900">{mainTitle}</h2>
@@ -575,6 +622,10 @@ export default function AdminDataBinsPanel({
             <AdminCrmPanel view={activeView} />
           ) : activeView === "team" ? (
             <AdminTeamPanel />
+          ) : activeView === "sites" ? (
+            <AdminSitesPanel />
+          ) : activeView === "liveProjects" ? (
+            <AdminLiveProjectsPanel />
           ) : activeView === "storage" || activeView === "storageCloud" ? (
             <StorageCloudPage mode="cloud" />
           ) : (

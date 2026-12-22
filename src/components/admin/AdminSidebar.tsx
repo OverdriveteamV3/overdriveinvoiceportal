@@ -30,6 +30,8 @@ export type AdminSidebarProps = {
   onSelectIntegrations: () => void;
   onSelectCrm?: (view: CrmView) => void;
   onSelectTeam?: () => void;
+  onSelectSites?: () => void;
+  onSelectLiveProjects?: () => void;
   onSelectStorage?: () => void;
   onNavigate?: () => void;
   embedded?: boolean;
@@ -84,6 +86,8 @@ export function AdminSidebarNav({
   onSelectIntegrations,
   onSelectCrm,
   onSelectTeam,
+  onSelectSites,
+  onSelectLiveProjects,
   onSelectStorage,
   onNavigate,
   embedded = false,
@@ -174,6 +178,20 @@ export function AdminSidebarNav({
             ) : null}
           </div>
         ))}
+        <NavItem
+          active={activeView === "sites"}
+          label="Client Sites"
+          description="Client website builds, billing, and site keys"
+          icon="globe"
+          onClick={() => navigate(() => onSelectSites?.())}
+        />
+        <NavItem
+          active={activeView === "liveProjects"}
+          label="Live Projects"
+          description="Manage each client's products, orders, bookings, messages, and content"
+          icon="activity"
+          onClick={() => navigate(() => onSelectLiveProjects?.())}
+        />
         <NavItem
           active={activeView === "storage" || activeView === "storageCloud"}
           label="My Storage"
